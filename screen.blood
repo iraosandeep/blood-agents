@@ -1,0 +1,223 @@
+/// What the agents screen shows and what each key does.
+namespace agents
+
+pub struct State {
+    pub rows: Vec<Session>,
+    pub loaded: bool,
+    pub error: str,
+    pub table: tui.kit.TableState,
+    /// Key of the highlighted session, so the highlight follows it when the order changes.
+    pub picked: str,
+    pub filter: str,
+    pub filtering: bool,
+    pub view_rows: u64,
+}
+
+pub fn State.new() -> State {
+    State { rows: [], loaded: false, error: "", table: tui.kit.TableState.new(), picked: "", filter: "", filtering: false, view_rows: 10 }
+}
+
+fn visible(s: State) -> Vec<u64> {
+    let want = std.text.ascii_lower_str(s.filter)
+    let out: Vec<u64> = []
+    for i in 0..s.rows.len() {
+        let r = s.rows[i]
+        let text = std.text.ascii_lower_str("${r.agent} ${r.status.label()} ${r.name} ${r.folder} ${r.host} ${r.pid}")
+        if text.contains(want) { out.push(i) }
+    }
+    out
+}
+
+/// Remembers which session is highlighted after the highlight moves.
+fn remember(mut s: State) {
+    let items = visible(s)
+    s.picked = if s.table.selected < items.len() { s.rows[items[s.table.selected]].key.clone() } else { "" }
+}
+
+/// Puts the highlight back on the remembered session after the rows change.
+fn restore(mut s: State) {
+    let items = visible(s)
+    let rows = s.view_rows
+    let at = s.table.selected
+    for i in 0..items.len() { if s.rows[items[i]].key == s.picked { at = i } }
+    s.table.select(at, items.len(), rows)
+    remember(mut s)
+}
+
+pub fn update(mut s: State, move msg: Msg) -> tui.Action {
+    match move msg {
+        .Found { rows } => {
+            s.rows = rows
+            s.loaded = true
+            s.error = ""
+            restore(mut s)
+        }
+        .Failed { reason } => { s.error = reason; s.loaded = true }
+        .Pick { row } => {
+            let n = visible(s).len()
+            let rows = s.view_rows
+            s.table.select(row, n, rows)
+            remember(mut s)
+        }
+    }
+    .Redraw
+}
+
+pub fn on_event(mut s: State, ev: terminal.Event) -> tui.Action {
+    let (code, mods, kind) = match ev {
+        .Key { code, mods, kind, .. } => (code, mods, kind),
+        .Resize { .. } => { return .Redraw }
+        _ => { return .None }
+    }
+    if kind == terminal.KEY_RELEASE { return .None }
+    let ctrl = mods & terminal.MOD_CTRL != 0
+    if ctrl && code == 'c' { return .Quit }
+    if s.filtering {
+        if !ctrl { agents.lib.edit_filter(mut s.filter, mut s.filtering, code) }
+        restore(mut s)
+        return .Redraw
+    }
+    let n = visible(s).len()
+    let rows = s.view_rows
+    if s.table.handle_key(ev, n, rows) {
+        remember(mut s)
+        return .Redraw
+    }
+    if ctrl { return .None }
+    if code == 'q' { return .Quit }
+    if code == '/' { s.filtering = true }
+    else if code == terminal.KEY_ESCAPE { s.filter = ""; restore(mut s) }
+    else { return .None }
+    .Redraw
+}
+
+fn count(s: State, status: Status) -> u64 {
+    let n: u64 = 0
+    for r in s.rows { if r.status == status { n += 1 } }
+    n
+}
+
+fn summary(s: State) -> str {
+    let parts = ["${s.rows.len()} ${if s.rows.len() == 1 { "session" } else { "sessions" }}"].to_vec()
+    for st in [Status.Waiting, .Working, .Running, .Loaded, .Idle] {
+        let n = count(s, st)
+        if n > 0 { parts.push("${n} ${st.label()}") }
+    }
+    std.text.join(parts, " · ")
+}
+
+fn status_color(th: tui.Theme, status: Status) -> ui.tokens.PackedColor {
+    match status {
+        .Waiting => th.danger.foreground,
+        .Working => th.ok.foreground,
+        .Running => th.accent.foreground,
+        .Loaded => th.accent.foreground,
+        .Idle => th.quiet.foreground,
+    }
+}
+
+/// Narrow terminals drop the less important columns.
+fn columns(w: u64) -> Vec<tui.kit.TableCol> {
+    let cols = [agents.lib.column("STATUS", .fixed(10)), agents.lib.column("AGENT", .fixed(11)), agents.lib.column("SESSION", .Fill)].to_vec()
+    if w >= 70 { cols.push(agents.lib.column("FOLDER", .Fill)) }
+    if w >= 100 { cols.push(agents.lib.column("IN", .fixed(10))) }
+    if w >= 60 { cols.push(agents.lib.column("ACTIVE", .fixed(8), true)) }
+    if w >= 110 {
+        cols.push(agents.lib.column("CPU", .fixed(7), true))
+        cols.push(agents.lib.column("MEMORY", .fixed(8), true))
+    }
+    cols
+}
+
+fn quiet_text(r: Session) -> str {
+    if r.status is .Working { return "now" }
+    match r.quiet_s { .Some(q) => format_duration(q), .None => "–" }
+}
+
+fn cell(r: Session, name: str) -> str {
+    match name {
+        "STATUS" => "● ${r.status.label()}",
+        "AGENT" => r.agent.clone(),
+        "SESSION" => if r.name.is_empty() { "(untitled)" } else { r.name.clone() },
+        "FOLDER" => r.folder.clone(),
+        "IN" => r.host.clone(),
+        "ACTIVE" => quiet_text(r),
+        "CPU" => "${r.cpu_tenths / 10}.${r.cpu_tenths % 10}%",
+        _ => agents.lib.format_memory(r.memory_kb),
+    }
+}
+
+fn detail(r: Session) -> str {
+    let parts: Vec<str> = []
+    if r.pid > 0 { parts.push("process ${r.pid}") }
+    if r.age_s > 0 { parts.push("open for ${format_duration(r.age_s)}") }
+    if r.helpers > 0 { parts.push("${r.helpers} helper ${if r.helpers == 1 { "process" } else { "processes" }}") }
+    if !r.note.is_empty() { parts.push(r.note.clone()) }
+    std.text.join(parts, " · ")
+}
+
+pub fn draw(mut s: State, mut v: tui.View<Msg>) {
+    let w = v.width().to_u64()
+    let h = v.height().to_u64()
+    let th = v.theme()
+    let show_detail = h >= 14
+    // Title, column headings and key hints, then five more rows for the detail panel.
+    s.view_rows = std.num.max(h.saturating_sub(if show_detail { 8 } else { 3 }), 1)
+    let items = visible(s)
+    let rows = s.view_rows
+    s.table.clamp(items.len(), rows)
+    let cols = columns(w)
+    v.col(width: .Fill, height: .Fill) { mut v =>
+        v.row(width: .Fill, height: .fixed(1), gap: 2, padding: .x(1)) { mut v =>
+            v.text("AI agents", foreground: th.accent.foreground, bold: true)
+            v.text(summary(s), foreground: th.text.foreground)
+            if s.filtering || !s.filter.is_empty() { v.text("/${s.filter}${if s.filtering { "▏" } else { "" }}", foreground: th.warn.foreground) }
+            if !s.error.is_empty() { v.text_untrusted(s.error, foreground: th.danger.foreground) }
+        }
+        v.col(width: .Fill, height: .Fill, padding: .x(1), clip: true) { mut v =>
+            tui.kit.table_header(mut v, "head", cols, s.table, 1)
+            if items.is_empty() {
+                v.text(if !s.loaded { "Loading…" } else if s.filter.is_empty() { "No AI agents are running" } else { "No matches" }, foreground: th.quiet.foreground)
+            }
+            let (first, end) = s.table.visible_bounds(items.len(), rows)
+            for i in first..end {
+                let r = s.rows[items[i]]
+                v.indexed(i) { mut v =>
+                    v.row_keyed("row", width: .Fill, height: .fixed(1), gap: 1, background: if i == s.table.selected { th.selected } else { ui.tokens.PackedColor.default() }) { mut v =>
+                        v.on_click(.Pick { row: i })
+                        for c in cols {
+                            let color = if c.title == "STATUS" { status_color(th, r.status) } else if r.status is .Idle { th.quiet.foreground } else { th.text.foreground }
+                            v.text_untrusted(cell(r, c.title), width: c.width, height: .fixed(1), foreground: color, align: c.align)
+                        }
+                    }
+                }
+            }
+        }
+        if show_detail {
+            v.col(width: .Fill, height: .fixed(5), border: .Rounded, border_color: th.border, padding: .x(1), clip: true) { mut v =>
+                if s.table.selected < items.len() {
+                    let r = s.rows[items[s.table.selected]]
+                    v.text_untrusted("${r.agent}: ${cell(r, "SESSION")}", foreground: th.title.foreground, bold: true)
+                    v.text_untrusted(if r.folder.is_empty() { "No folder" } else { r.folder.clone() }, foreground: th.text.foreground)
+                    v.text_untrusted(detail(r), foreground: th.quiet.foreground)
+                }
+            }
+        }
+        let hints: Vec<tui.kit.KeyHint> = if s.filtering {
+            [agents.lib.hint("type", "to filter"), agents.lib.hint("enter", "keep"), agents.lib.hint("esc", "clear")]
+        } else {
+            [agents.lib.hint("↑↓", "move"), agents.lib.hint("/", "filter"), agents.lib.hint("q", "quit")]
+        }
+        tui.kit.key_hints(mut v, "hints", hints)
+    }
+}
+
+/// Every session as plain text, one per line.
+pub fn as_text(s: State) -> str {
+    let out = "${summary(s)}\n"
+    for r in s.rows {
+        let name = if r.name.is_empty() { "(untitled)" } else { r.name.clone() }
+        out.push("  ${terminal.sanitize("${r.status.label()}  ${r.agent}  ${name}  ${r.folder}  in ${r.host}")}\n")
+    }
+    out
+}

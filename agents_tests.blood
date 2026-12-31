@@ -1,0 +1,124 @@
+namespace agents
+
+const LISTING: str = "    1     0 10-00:00:00   0.0  1000 /sbin/launchd\n  100     1    02:00:00   1.0  5000 /Applications/Zed.app/Contents/MacOS/zed\n  200   100    01:00:00   0.0  3000 /Users/me/Library/Application Support/Zed/claude-agent\n  201   200    01:00:00   2.5 40000 /Users/me/Library/Application Support/Zed/claude\n  202   201       30:00   0.5 10000 node\n  300     1    05:00:00   0.0  4000 /Applications/iTerm.app/Contents/MacOS/iTerm2\n  301   300    05:00:00   0.0  1000 -zsh\n  302   301       10:00   0.0  2000 node\n  303   302       10:00   4.0 90000 /opt/homebrew/lib/node_modules/@openai/codex/vendor/codex\n  304   301       09:00   0.0  2000 /usr/local/bin/ollama\n  305   301       08:00   0.0  2000 /opt/homebrew/bin/python3\n  306   301       07:00   0.0  2000 node\n  400     1       07:00   0.0  2000 /usr/local/bin/ollama\n"
+
+const ARGUMENTS: str = "  201 /Users/me/Library/Application Support/Zed/claude --verbose\n  202 node /Users/me/.npm/mcp-server.js --about codex\n  302 node /opt/homebrew/bin/codex\n  303 /opt/homebrew/lib/node_modules/@openai/codex/vendor/codex\n  304 ollama run llama3.2 --verbose\n  305 /opt/homebrew/bin/python3 /opt/homebrew/bin/aider --model x\n  306 node server.js claude\n  400 ollama serve\n"
+
+const NOW: i64 = 1_800_000_000_000
+
+fn claude_file(status: str) -> ClaudeSession {
+    ClaudeSession { pid: 201, cwd: "/Users/me/shop", name: .Some("Fix the cart"), status: .Some(status.clone()), updatedAt: .Some(NOW - 90_000), version: .Some("2.1") }
+}
+
+fn found(status: str) -> Vec<Session> {
+    let rows = find_sessions(agents.lib.parse_unix_processes(LISTING, ARGUMENTS, false), [claude_file(status)], NOW)
+    sort_sessions(mut rows)
+    rows
+}
+
+fn session(key: str) -> Session {
+    Session { key: key.clone(), pid: 1, agent: "Codex", status: .Idle, name: key.clone(), folder: "", host: "zed", cpu_tenths: 0, memory_kb: 0, helpers: 0, age_s: 1, quiet_s: .None, note: "" }
+}
+
+test "each agent appears once, and helpers and servers do not" {
+    let names: Vec<str> = []
+    for r in found("busy") { names.push("${r.agent} ${r.pid}") }
+    assert names == ["Claude Code 201", "Aider 305", "Ollama 304", "Codex 303"]
+}
+
+test "claude details come from its session file" {
+    let r = found("busy")[0]
+    assert r.name == "Fix the cart" && r.folder == "/Users/me/shop"
+    assert r.status == .Working && r.quiet_s == .Some(90)
+    assert r.host == "zed"
+}
+
+test "helpers count towards their session" {
+    let r = found("busy")[0]
+    assert r.helpers == 1 && r.memory_kb == 50000 && r.cpu_tenths == 30
+}
+
+test "a waiting session is marked, and an unknown status is only running" {
+    assert found("waiting")[0].status == .Waiting
+    assert found("something new")[0].status == .Running
+}
+
+test "a session file for a process that is not claude is ignored" {
+    let stale = ClaudeSession { pid: 100, cwd: "/old", name: .Some("Old"), status: .Some("busy"), updatedAt: .None, version: .None }
+    for r in find_sessions(agents.lib.parse_unix_processes(LISTING, ARGUMENTS, false), [stale], NOW) { assert r.name != "Old" }
+}
+
+test "ollama run shows the model" {
+    let runs = found("idle").filter { r => r.pid == 304 }
+    assert runs.len() == 1 && runs[0].name == "llama3.2" && runs[0].host == "iTerm2"
+}
+
+test "claude session files decode with extra or missing fields" {
+    let c = std.json.decode<ClaudeSession>("{\"pid\":7,\"sessionId\":\"x\",\"cwd\":\"/a\",\"peerFeatures\":[1],\"status\":\"idle\"}")?
+    assert c.pid == 7 && c.name is .None
+}
+
+test "models in ollama memory are listed" {
+    let rows = ollama_sessions("{\"models\":[{\"name\":\"qwen3:8b\",\"model\":\"qwen3:8b\",\"size\":2147483648,\"details\":{\"family\":\"q\"}}]}")
+    assert rows.len() == 1 && rows[0].name == "qwen3:8b" && rows[0].status == .Loaded
+    assert agents.lib.format_memory(rows[0].memory_kb) == "2.0 GB"
+    assert ollama_sessions("{\"models\":[]}").is_empty() && ollama_sessions("not json").is_empty()
+}
+
+test "codex status follows the last turn" {
+    let start = "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n"
+    let done = "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\"}}\n"
+    let quoted = "{\"type\":\"response_item\",\"text\":\"{\\\"type\\\":\\\"task_started\\\"}\"}\n"
+    assert codex_status("${start}") == .Working
+    assert codex_status("${start}${done}${quoted}") == .Idle
+    assert codex_status("") == .Running
+}
+
+test "durations" {
+    assert format_duration(87_477) == "1d 0h" && format_duration(771) == "12m"
+}
+
+test "the highlight follows its session when the order changes" {
+    let s = State.new()
+    let _ = update(mut s, .Found { rows: [session("a"), session("b")] })
+    let _ = on_event(mut s, .Key { code: terminal.KEY_DOWN, mods: 0, kind: terminal.KEY_PRESS })
+    assert s.picked == "b"
+    let _ = update(mut s, .Found { rows: [session("b"), session("c"), session("a")] })
+    assert s.picked == "b" && s.table.selected == 0
+}
+
+test "the screen fits wide and narrow terminals" {
+    let s = State.new()
+    let _ = update(mut s, .Found { rows: found("waiting") })
+    let app = tui.TestApp.new<Msg>(130, 24)
+    app.draw { mut v => draw(mut s, mut v) }
+    for text in ["4 sessions · 1 needs you · 3 running", "Fix the cart", "/Users/me/shop", "llama3.2", "1 helper process", "MEMORY"] { assert app.contains(text) }
+    let small = tui.TestApp.new<Msg>(50, 10)
+    small.draw { mut v => draw(mut s, mut v) }
+    assert small.contains("Fix the cart") && !small.contains("MEMORY")
+}
+
+test "an empty list says so" {
+    let s = State.new()
+    let _ = update(mut s, .Found { rows: [] })
+    let app = tui.TestApp.new<Msg>(80, 20)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("No AI agents are running")
+}
+
+test "windows agents are found through quoted paths" {
+    let text = "50\t1\t99\t0\t10\texplorer.exe\tC:\\Windows\\explorer.exe\n60\t50\t99\t0\t10\tWindowsTerminal.exe\t\n70\t60\t99\t3\t10\tnode.exe\t\"C:\\Program Files\\nodejs\\node.exe\" \"C:\\Users\\me\\npm\\node_modules\\@google\\gemini-cli\\dist\\index.js\"\n80\t60\t9\t0\t10\tollama.exe\t\"C:\\Ollama App\\ollama.exe\" run qwen3\n"
+    let rows = find_sessions(agents.lib.parse_windows_processes(text), [], NOW)
+    assert rows.len() == 2
+    assert rows[0].agent == "Gemini" && rows[0].host == "WindowsTerminal" && rows[0].cpu_tenths == 30
+    assert rows[1].agent == "Ollama" && rows[1].name == "qwen3"
+}
+
+test "opencode and the server it starts are one session" {
+    let listing = "  10     1 10:00 0.0 100 /Applications/Rex.app/Contents/MacOS/Rex\n  11    10 10:00 0.0 200 opencode\n  12    11 10:00 1.0 300 /Users/me/.opencode/bin/opencode\n  13    12 10:00 0.0 400 /Users/me/.cache/opencode-pty\n  20     1 10:00 0.0 100 /Users/me/.opencode/bin/opencode\n"
+    let arguments = "  11 opencode\n  12 /Users/me/.opencode/bin/opencode serve --service\n  20 /Users/me/.opencode/bin/opencode serve\n"
+    let rows = find_sessions(agents.lib.parse_unix_processes(listing, arguments, false), [], NOW)
+    assert rows.len() == 2
+    assert rows[0].pid == 11 && rows[0].helpers == 2 && rows[0].memory_kb == 900
+    assert rows[1].pid == 20 && rows[1].name == "Background server"
+}

@@ -1,0 +1,229 @@
+/// Finds AI agent sessions in process listings. Everything here is pure, so tests need no agents.
+namespace agents
+
+@derive(Copy, Eq, Show)
+pub enum Status { Waiting, Working, Running, Idle, Loaded }
+
+pub fn Status.label(s: Status) -> str {
+    match s {
+        .Waiting => "needs you",
+        .Working => "working",
+        .Running => "running",
+        .Idle => "idle",
+        .Loaded => "loaded",
+    }
+}
+
+fn Status.rank(s: Status) -> u64 {
+    match s { .Waiting => 0, .Working => 1, .Running => 2, .Loaded => 3, .Idle => 4 }
+}
+
+@derive(Eq, Show)
+pub struct Session {
+    /// Identifies the row between refreshes, so the highlight stays on the same session.
+    pub key: str,
+    pub pid: u64,
+    pub agent: str,
+    pub status: Status,
+    pub name: str,
+    pub folder: str,
+    /// The app the session runs in, such as a terminal or an editor.
+    pub host: str,
+    pub cpu_tenths: u64,
+    /// Includes helper processes the session started, such as MCP servers.
+    pub memory_kb: u64,
+    pub helpers: u64,
+    pub age_s: u64,
+    /// Seconds since the last activity, when the agent records it.
+    pub quiet_s: Option<u64>,
+    pub note: str,
+}
+
+/// Claude Code writes one of these for each live session, in `~/.claude/sessions/PID.json`.
+@derive(std.Json)
+pub struct ClaudeSession {
+    pub pid: u64,
+    pub cwd: str,
+    pub name: Option<str>,
+    pub status: Option<str>,
+    pub updatedAt: Option<i64>,
+    pub version: Option<str>,
+}
+
+@derive(std.Json)
+struct OllamaModel { name: str, size: u64 }
+
+@derive(std.Json)
+struct OllamaModels { models: Vec<OllamaModel> }
+
+/// The display name for an agent's program name, or `""` when it is not a known agent.
+fn agent_label(program: str) -> str {
+    match program {
+        "claude" => "Claude Code",
+        "codex" => "Codex",
+        "gemini" => "Gemini",
+        "opencode" => "OpenCode",
+        "aider" => "Aider",
+        "cursor-agent" => "Cursor",
+        "copilot" => "Copilot",
+        "goose" => "Goose",
+        "amp" => "Amp",
+        "crush" => "Crush",
+        "qwen" => "Qwen",
+        "droid" => "Droid",
+        "kiro-cli" => "Kiro",
+        "hermes" => "Hermes",
+        "pi" => "Pi",
+        _ => "",
+    }
+}
+
+fn is_runtime(program: str) -> bool {
+    program == "node" || program == "bun" || program == "deno" || std.text.ascii_lower_str(program).starts_with("python")
+}
+
+/// Names the agent a process belongs to, or `""`. Some agents are scripts, so for `node` or
+/// `python` this looks at the script. It ignores later arguments, where a prompt could mention
+/// any agent.
+fn classify(command: str, arguments: str) -> str {
+    let program = agents.lib.base_name(command)
+    let at: u64 = 0
+    let _ = agents.lib.next_argument(arguments, mut at)
+    let script = agents.lib.next_argument(arguments, mut at).replace("\\", "/")
+    if program == "ollama" { return if script == "run" { "Ollama" } else { "" } }
+    if !is_runtime(program) { return agent_label(program) }
+    if script.contains("/@openai/codex/") { return "Codex" }
+    if script.contains("/@google/gemini-cli/") { return "Gemini" }
+    if script.contains("/@github/copilot/") { return "Copilot" }
+    if script.contains("/@qwen-code/") { return "Qwen" }
+    if script.contains("/@anthropic-ai/claude-code/") { return "Claude Code" }
+    if script.contains("/cursor-agent/") { return "Cursor" }
+    agent_label(agents.lib.base_name(script).replace(".mjs", "").replace(".js", "").replace(".py", ""))
+}
+
+/// Whether a Codex transcript ends in the middle of a turn.
+pub fn codex_status(transcript: str) -> Status {
+    let status: Status = .Running
+    for line in transcript.lines() {
+        if line.contains("\"type\":\"task_started\"") { status = .Working }
+        else if line.contains("\"type\":\"task_complete\"") || line.contains("\"type\":\"turn_aborted\"") { status = .Idle }
+    }
+    status
+}
+
+fn claude_status(text: str) -> Status {
+    match text { "busy" => .Working, "waiting" => .Waiting, "idle" => .Idle, _ => .Running }
+}
+
+/// The outermost app above `pid`, which is where the user will find the session.
+fn host_of(by_pid: Map<u64, u64>, processes: Vec<agents.lib.Process>, pid: u64) -> str {
+    let at = pid
+    let host = ""
+    for _ in 0..64u64 {
+        let .Some(i) = by_pid.lookup(at) else { break }
+        if processes[i].parent <= 1 { break }
+        at = processes[i].parent
+        if by_pid.lookup(at) is .Some(p) {
+            let name = agents.lib.base_name(processes[p].command)
+            // Explorer starts every app a Windows user opens, so the app below it is the answer.
+            if name == "explorer" { break }
+            host = name
+        }
+    }
+    if host.is_empty() { "background" } else { host }
+}
+
+/// Builds one row for each running agent from the process list and Claude's session files.
+pub fn find_sessions(processes: Vec<agents.lib.Process>, claude: Vec<ClaudeSession>, now_ms: i64) -> Vec<Session> {
+    let by_pid: Map<u64, u64> = Map.new()
+    for i in 0..processes.len() { by_pid.insert(processes[i].pid, i) }
+
+    let labels: Vec<str> = []
+    for p in processes { labels.push(classify(p.command, p.arguments)) }
+    // An agent that directly starts another copy of itself is one session. Agents installed with npm
+    // do this through a small script, so keep the program inside it. Otherwise the inner one is a
+    // helper, such as OpenCode's server, so keep the outer one.
+    let hidden: Set<u64> = Set.new()
+    for i in 0..processes.len() {
+        if labels[i].is_empty() { continue }
+        if by_pid.lookup(processes[i].parent) is .Some(up) {
+            if up != i && labels[up] == labels[i] {
+                let _ = hidden.insert(if is_runtime(agents.lib.base_name(processes[up].command)) { up } else { i })
+            }
+        }
+    }
+
+    let out: Vec<Session> = []
+    let row_of: Map<u64, u64> = Map.new()
+    for i in 0..processes.len() {
+        if labels[i].is_empty() || hidden.contains(i) { continue }
+        let p = processes[i]
+        let s = Session {
+            key: "${p.pid}", pid: p.pid, agent: labels[i].clone(), status: .Running, name: "", folder: "",
+            host: host_of(by_pid, processes, p.pid), cpu_tenths: 0, memory_kb: 0, helpers: 0,
+            age_s: p.age_s, quiet_s: .None, note: "",
+        }
+        let line = p.arguments
+        if s.agent == "Ollama" {
+            let at: u64 = 0
+            for _ in 0..2u64 { let _ = agents.lib.next_argument(line, mut at) }
+            s.name = agents.lib.next_argument(line, mut at)
+        } else if s.agent == "Codex" && (line.contains(" app-server") || line.contains(" mcp-server")) || s.agent == "OpenCode" && line.contains(" serve") {
+            s.name = "Background server"
+        }
+        if s.agent == "Claude Code" {
+            for c in claude {
+                if c.pid != p.pid { continue }
+                s.name = c.name.clone() ?? ""
+                s.folder = c.cwd.clone()
+                s.status = claude_status(c.status ?? "")
+                if c.updatedAt is .Some(t) { s.quiet_s = .Some(if now_ms > t { ((now_ms - t) / 1000).to_u64() } else { 0 }) }
+                if c.version is .Some(v) { s.note = "version ${v}" }
+            }
+        }
+        row_of.insert(p.pid, out.len())
+        out.push(move s)
+    }
+
+    // Each process counts towards the nearest session above it.
+    for p in processes {
+        let at = p.pid
+        for _ in 0..64u64 {
+            if row_of.lookup(at) is .Some(row) {
+                out[row].cpu_tenths += p.cpu_tenths
+                out[row].memory_kb += p.rss_kb
+                if p.pid != at { out[row].helpers += 1 }
+                break
+            }
+            let .Some(i) = by_pid.lookup(at) else { break }
+            at = processes[i].parent
+        }
+    }
+    out
+}
+
+/// One row for each model Ollama has in memory, from its `/api/ps` response.
+pub fn ollama_sessions(json: str) -> Vec<Session> {
+    let found = std.json.decode<OllamaModels>(json) ?? OllamaModels { models: [] }
+    let out: Vec<Session> = []
+    for m in found.models {
+        out.push(Session {
+            key: "ollama ${m.name}", pid: 0, agent: "Ollama", status: .Loaded, name: m.name.clone(), folder: "",
+            host: "Ollama", cpu_tenths: 0, memory_kb: m.size / 1024, helpers: 0, age_s: 0, quiet_s: .None,
+            note: "model in memory",
+        })
+    }
+    out
+}
+
+/// Sessions that need attention come first, then the most recently active.
+pub fn sort_sessions(mut rows: Vec<Session>) {
+    std.sort.sort_by_key(mut rows) { s => (s.status.rank(), s.quiet_s ?? s.age_s, s.pid) }
+}
+
+pub fn format_duration(seconds: u64) -> str {
+    if seconds < 60 { "${seconds}s" }
+    else if seconds < 3600 { "${seconds / 60}m" }
+    else if seconds < 86_400 { "${seconds / 3600}h ${seconds % 3600 / 60}m" }
+    else { "${seconds / 86_400}d ${seconds % 86_400 / 3600}h" }
+}

@@ -1,0 +1,40 @@
+namespace agents.lib
+
+test "macOS processes keep names with spaces" {
+    let rows = parse_unix_processes("  410     1 01-00:17:57  38.4  93360 /System/WindowServer\n 77 1 12:51 2,0 2048 /Applications/My App.app/My App\n\n", "  410 /System/WindowServer -daemon\n", false)
+    assert rows.len() == 2
+    assert rows[0] == Process { pid: 410, parent: 1, age_s: 87_477, cpu_tenths: 384, rss_kb: 93360, command: "/System/WindowServer", arguments: "/System/WindowServer -daemon" }
+    assert rows[1].cpu_tenths == 20 && rows[1].age_s == 771 && base_name(rows[1].command) == "My App"
+}
+
+test "linux uses the command line when the name is cut short or renamed" {
+    assert linux_command("systemd-resolve", "/usr/lib/systemd/systemd-resolved") == "/usr/lib/systemd/systemd-resolved"
+    assert linux_command("MainThread", "node /usr/bin/gemini") == "node"
+    assert linux_command("claude", "claude --resume") == "claude"
+    assert linux_command("kworker/0:1H-kbl", "[kworker/0:1H-kblockd]") == "kworker/0:1H-kbl"
+}
+
+test "windows processes skip the idle process" {
+    let rows = parse_windows_processes("0\t0\t0\t700\t8\tSystem Idle Process\t\r\n70\t60\t99\t3\t10\tnode.exe\tnode.exe a.js\r\n")
+    assert rows == [Process { pid: 70, parent: 60, age_s: 99, cpu_tenths: 30, rss_kb: 10, command: "node", arguments: "node.exe a.js" }]
+}
+
+test "lsof gives the folder and the codex transcript" {
+    let files = parse_open_files("p303\nfcwd\nn/Users/me/api\nf12\nn/Users/me/.codex/sessions/2026/a.jsonl\nf13\nn/dev/null\n")
+    assert files == [OpenFiles { pid: 303, cwd: "/Users/me/api", transcript: "/Users/me/.codex/sessions/2026/a.jsonl" }]
+}
+
+test "tail starts at a whole line" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("a.log", "first\nsecond\nthird\n")?
+        assert tail("a.log", 1000)? == "first\nsecond\nthird\n"
+        assert tail("a.log", 8)? == "third\n"
+    }
+}
+
+test "quoted arguments stay together" {
+    let at: u64 = 0
+    let line = "\"C:\\Program Files\\node.exe\" run x"
+    assert next_argument(line, mut at) == "C:\\Program Files\\node.exe"
+    assert next_argument(line, mut at) == "run" && next_argument(line, mut at) == "x" && next_argument(line, mut at) == ""
+}

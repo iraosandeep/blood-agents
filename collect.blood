@@ -1,0 +1,73 @@
+/// Gathers live sessions from the process list, Claude's and Codex's own files, and Ollama's local API.
+/// It only reads, and nothing leaves this computer.
+namespace agents
+
+pub enum Msg {
+    Found { rows: Vec<Session> },
+    Failed { reason: str },
+    Pick { row: u64 },
+}
+
+@derive(std.Json)
+struct CodexTitle { id: str, thread_name: str }
+
+/// Session files can outlive a crashed session. `find_sessions` drops those, because it only uses
+/// a file whose process is a running Claude.
+fn read_claude(home: str) -> Vec<ClaudeSession> needs { std.sys.Fs } {
+    let dir = std.path.join(home, ".claude/sessions")
+    let out: Vec<ClaudeSession> = []
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if !e.name.ends_with(".json") { continue }
+        let text = std.sys.Fs.read_text(std.path.join(dir, e.name)) ?? ""
+        let found: Option<ClaudeSession> = try std.json.decode<ClaudeSession>(text)
+        match move found { .Some(c) => { out.push(move c) }, .None => {} }
+    }
+    out
+}
+
+/// The title Codex gave a thread. Its transcript's file name ends in the thread's 36-character id.
+fn codex_title(home: str, transcript: str) -> str needs { std.sys.Fs } {
+    let stem = agents.lib.base_name(transcript).replace(".jsonl", "")
+    let index = std.sys.Fs.read_text(std.path.join(home, ".codex/session_index.jsonl")) ?? ""
+    let title = ""
+    for line in index.lines() {
+        let found: Option<CodexTitle> = try std.json.decode<CodexTitle>(line)
+        if found is .Some(t) { if !t.id.is_empty() && stem.ends_with(t.id) { title = t.thread_name.clone() } }
+    }
+    title
+}
+
+/// Fills in what the process list can't say: the folder, and Codex's title and status.
+fn add_open_files(mut rows: Vec<Session>, home: str, now_ms: i64) needs { std.sys.Process, std.sys.Fs } {
+    let pids: Vec<u64> = []
+    for s in rows { if s.folder.is_empty() { pids.push(s.pid) } }
+    let files = agents.lib.open_files(pids)
+    for i in 0..rows.len() {
+        for f in files {
+            if f.pid != rows[i].pid { continue }
+            if rows[i].folder.is_empty() { rows[i].folder = f.cwd.clone() }
+            if rows[i].agent == "Codex" && !f.transcript.is_empty() {
+                rows[i].status = codex_status(agents.lib.tail(f.transcript, 1_048_576) ?? "")
+                rows[i].name = codex_title(home, f.transcript)
+                let stat: Option<std.sys.Stat> = try std.sys.Fs.stat(f.transcript)
+                if stat is .Some(st) { rows[i].quiet_s = .Some(((now_ms - st.modified.ns / 1_000_000) / 1000).to_u64()) }
+            }
+        }
+    }
+}
+
+pub fn collect(home: str) -> Msg needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let running = agents.lib.processes()
+    if running.is_empty() { return .Failed { reason: "could not list processes" } }
+    let now_ms = std.time.wall_ns() / 1_000_000
+    let rows = find_sessions(running, read_claude(home), now_ms)
+    add_open_files(mut rows, home, now_ms)
+    // Asks over HTTP because the `ollama` command would start Ollama when it is closed.
+    let models = agents.lib.output_of("curl", ["-s", "-m", "1", "http://127.0.0.1:11434/api/ps"], 2)
+    if !models.is_empty() { for m in ollama_sessions(models) { rows.push(m.clone()) } }
+    for i in 0..rows.len() {
+        if !home.is_empty() && rows[i].folder.starts_with(home) { rows[i].folder = "~${rows[i].folder[home.len()..rows[i].folder.len()]}" }
+    }
+    sort_sessions(mut rows)
+    .Found { rows: move rows }
+}

@@ -1,0 +1,8 @@
+.blood/
+/dist/
+/blood-agents
+*.exe
+*.pdb
+*.o
+*.obj
+.DS_Store
