@@ -1,0 +1,231 @@
+/// Tests for stopping, resuming, notifying, previews and usage.
+namespace agents
+
+fn idle_session(key: str, quiet: u64) -> Session {
+    Session {
+        key: key.clone(), pid: 50, agent: "Claude Code", status: .Idle, name: "Chat ${key}", folder: "/Users/me/shop", host: "zed",
+        cpu_tenths: 0, memory_kb: 0, helpers: 0, age_s: 9000, quiet_s: .Some(quiet), note: "", id: "id-${key}",
+    }
+}
+
+fn open(rows: Vec<Session>) -> State {
+    let s = State.new("/Users/me", 7200)
+    let _ = update(mut s, .Found { rows: rows.clone() })
+    s
+}
+
+fn press(mut s: State, code: u32) { let _ = on_event(mut s, .Key { code, mods: 0, kind: terminal.KEY_PRESS }) }
+
+fn screen_of(mut s: State) -> str {
+    let app = tui.TestApp.new<Msg>(140, 30)
+    app.draw { mut v => draw(mut s, mut v) }
+    app.text()
+}
+
+fn process(pid: u64, parent: u64, age_s: u64) -> agents.lib.Process {
+    agents.lib.Process { pid, parent, age_s, cpu_tenths: 0, rss_kb: 0, command: "x", arguments: "" }
+}
+
+test "stopping asks first, and only y goes ahead" {
+    let s = open([idle_session("a", 10)])
+    press(mut s, 'x')
+    let shown = screen_of(mut s)
+    assert shown.contains("Stop this session?") && shown.contains("Chat a")
+    assert s.jobs.is_empty()
+    press(mut s, terminal.KEY_ENTER)
+    assert s.jobs.is_empty() && !(s.dialog is .Closed)
+    press(mut s, 'n')
+    assert s.jobs.is_empty() && s.dialog is .Closed
+    press(mut s, 'x')
+    press(mut s, 'y')
+    assert s.jobs.len() == 1 && s.dialog is .Closed
+    let .Stop { targets, force, idle_for_s } = s.jobs[0] else { assert false; return }
+    assert targets.len() == 1 && targets[0].key == "a" && !force && idle_for_s is .None
+}
+
+test "the confirmation keeps its session when the list changes" {
+    let s = open([idle_session("a", 10), idle_session("b", 20)])
+    press(mut s, 'x')
+    let _ = update(mut s, .Found { rows: [idle_session("b", 20)] })
+    press(mut s, 'y')
+    let .Stop { targets, .. } = s.jobs[0] else { assert false; return }
+    assert targets.len() == 1 && targets[0].key == "a"
+}
+
+test "stop idle takes only sessions that report being idle for long enough" {
+    let working = idle_session("w", 9999)
+    working.status = .Working
+    let unknown = idle_session("u", 9999)
+    unknown.status = .Running
+    let s = open([idle_session("old", 7200), idle_session("new", 7199), working, unknown])
+    press(mut s, 'X')
+    let shown = screen_of(mut s)
+    assert shown.contains("Stop everything idle for over 2h 0m?") && shown.contains("idle 2h 0m")
+    press(mut s, 'y')
+    let .Stop { targets, idle_for_s, .. } = s.jobs[0] else { assert false; return }
+    assert targets.len() == 1 && targets[0].key == "old" && idle_for_s == .Some(7200)
+    let none = open([idle_session("new", 5)])
+    press(mut none, 'X')
+    assert none.jobs.is_empty() && none.dialog is .Closed && none.note.contains("Nothing")
+}
+
+test "a session that ignores the request can be forced, but only after asking" {
+    let s = open([idle_session("a", 10)])
+    let _ = update(mut s, .StopDone { stopped: [], ignored: [idle_session("a", 10)], skipped: 0, refused: 0, forced: false })
+    assert screen_of(mut s).contains("Force stop?") && s.jobs.is_empty()
+    press(mut s, 'y')
+    let .Stop { force, .. } = s.jobs[0] else { assert false; return }
+    assert force
+}
+
+test "a stopped session stays listed until it is resumed" {
+    let s = open([idle_session("a", 10), idle_session("b", 20)])
+    let _ = update(mut s, .StopDone { stopped: [idle_session("a", 10)], ignored: [], skipped: 0, refused: 0, forced: false })
+    let _ = update(mut s, .Found { rows: [idle_session("b", 20)] })
+    assert s.rows.len() == 2 && s.rows[1].status == .Stopped
+    assert summary(s) == "1 session · 1 idle · 1 stopped"
+    let resumed = idle_session("c", 1)
+    resumed.id = "id-a"
+    let _ = update(mut s, .Found { rows: [idle_session("b", 20), resumed] })
+    assert s.rows.len() == 2 && s.stopped.is_empty()
+}
+
+test "stopping a second session keeps the first one listed" {
+    let s = open([idle_session("a", 10), idle_session("b", 20)])
+    for key in ["a", "b"] {
+        let _ = update(mut s, .StopDone { stopped: [idle_session(key, 10)], ignored: [], skipped: 0, refused: 0, forced: false })
+    }
+    let _ = update(mut s, .Found { rows: [] })
+    assert summary(s) == "0 sessions · 2 stopped"
+}
+
+test "a reused process id is not the same process" {
+    assert is_same(process(5, 1, 100), 900, 1000) && is_same(process(5, 1, 98), 900, 1000)
+    assert !is_same(process(5, 1, 10), 900, 1000)
+}
+
+test "helpers leave out other sessions and this app" {
+    let all = [process(1, 0, 9), process(10, 1, 9), process(11, 10, 9), process(12, 11, 9), process(20, 11, 9), process(21, 20, 9), process(30, 11, 9), process(40, 1, 9)].to_vec()
+    let pids = helpers_of(all, 10, [10, 20], 30).map { p => p.pid }
+    assert pids == [11, 12]
+}
+
+test "resume commands quote the folder" {
+    let r = idle_session("a", 1)
+    r.folder = "/Users/me/it's here"
+    assert resume_command(r, false) == "cd '/Users/me/it'\\''s here' && claude --resume id-a"
+    assert resume_command(r, true) == "cd '/Users/me/it''s here'; claude --resume id-a"
+    r.agent = "Codex"
+    assert resume_command(r, false).ends_with("codex resume id-a")
+    r.id = "x; rm -rf"
+    assert resume_command(r, false) == ""
+}
+
+test "notifications come once, on a change, and can be muted" {
+    let busy = idle_session("a", 0)
+    busy.status = .Working
+    let s = open([busy])
+    assert s.jobs.is_empty()
+    let _ = update(mut s, .Found { rows: [idle_session("a", 0)] })
+    assert s.jobs.len() == 1
+    let .Notify { title, body } = s.jobs[0] else { assert false; return }
+    assert title == "Claude Code finished" && body == "Chat a"
+    let _ = update(mut s, .Found { rows: [idle_session("a", 2)] })
+    assert s.jobs.len() == 1
+    press(mut s, 'n')
+    let waiting = idle_session("a", 0)
+    waiting.status = .Waiting
+    let _ = update(mut s, .Found { rows: [waiting] })
+    assert s.jobs.len() == 1
+}
+
+test "the preview shows messages and scrolls" {
+    let s = open([idle_session("a", 10)])
+    press(mut s, terminal.KEY_ENTER)
+    assert s.jobs[0] is .Preview { .. }
+    let long = Vec.filled(60, "filler")
+    let messages: Vec<Message> = [Message { from_user: true, text: "first words\n${std.text.join(long, "\n")}" }, Message { from_user: false, text: "last words" }]
+    let _ = update(mut s, .Previewed { key: "a", messages })
+    let bottom = screen_of(mut s)
+    assert bottom.contains("last words") && !bottom.contains("first words")
+    for _ in 0..9u64 { press(mut s, terminal.KEY_PAGE_UP) }
+    assert screen_of(mut s).contains("first words")
+    press(mut s, terminal.KEY_ESCAPE)
+    assert s.dialog is .Closed
+}
+
+test "claude messages leave out tool results and added notes" {
+    let text = "{\"type\":\"user\",\"message\":{\"content\":\"Fix it\"}}\n{\"type\":\"user\",\"isMeta\":true,\"message\":{\"content\":\"meta\"}}\n{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"content\":\"x\"}]}}\n{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"<system-reminder>no\"},{\"type\":\"text\",\"text\":\"Thanks\"}]}}\n{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"thinking\"},{\"type\":\"text\",\"text\":\"Done\"}]}}\nbroken"
+    let m = last_messages(text, false, 12)
+    assert m == [Message { from_user: true, text: "Fix it" }, Message { from_user: true, text: "Thanks" }, Message { from_user: false, text: "Done" }]
+    assert last_messages(text, false, 1).len() == 1
+}
+
+test "codex messages" {
+    let text = "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"developer\",\"content\":[{\"type\":\"input_text\",\"text\":\"rules\"}]}}\n{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Hi\"}]}}\n"
+    assert last_messages(text, true, 12) == [Message { from_user: true, text: "Hi" }]
+}
+
+fn usage_line(id: str, model: str, usage: str) -> str { "{\"type\":\"assistant\",\"message\":{\"id\":\"${id}\",\"model\":\"${model}\",\"usage\":{${usage}}}}" }
+
+test "a repeated reply is counted once, at the right price" {
+    let f = UsageFile {}
+    f.add_line(usage_line("a", "claude-opus-5-6", "\"input_tokens\":1000000,\"output_tokens\":1"))
+    f.add_line(usage_line("a", "claude-opus-5-6", "\"input_tokens\":1000000,\"output_tokens\":1000000"))
+    assert f.total == Usage { input: 1_000_000, output: 1_000_000, cost_nano: 24_000_000_000 }
+    f.add_line(usage_line("b", "claude-opus-5-6", "\"input_tokens\":0,\"output_tokens\":0,\"cache_read_input_tokens\":1000000,\"cache_creation_input_tokens\":2000000,\"cache_creation\":{\"ephemeral_1h_input_tokens\":1000000}"))
+    // $24, then $0.20 to read, $5 for a 5-minute write and $8 for an hour's.
+    assert format_cost(f.total.cost_nano) == "$37.20" && f.total.short() == "≈$37.20"
+}
+
+test "a model with no known price shows tokens" {
+    let f = UsageFile {}
+    f.add_line(usage_line("a", "gemma4:e2b", "\"input_tokens\":1200000,\"output_tokens\":100000"))
+    assert f.total.short() == "1.3M tok"
+}
+
+test "a transcript is counted as it grows" {
+    provide { std.sys.MemFs } {
+        let f = UsageFile {}
+        let one = usage_line("a", "claude-haiku-4-5", "\"input_tokens\":10,\"output_tokens\":1")
+        std.sys.write_text("t.jsonl", "${one}\nhalf a li")?
+        f.read_new("t.jsonl")?
+        f.read_new("t.jsonl")?
+        assert f.total.input == 10
+        let two = usage_line("b", "claude-haiku-4-5", "\"input_tokens\":5,\"output_tokens\":1")
+        std.sys.write_text("t.jsonl", "${one}\n${two}\n")?
+        f.read_new("t.jsonl")?
+        assert f.total.input == 15
+    }
+}
+
+test "opencode sessions match by folder and start time" {
+    let a = idle_session("a", 0)
+    a.agent = "OpenCode"
+    a.name = ""
+    a.id = ""
+    a.status = .Running
+    a.started_s = 1000
+    let rows = [a].to_vec()
+    let old = "{\"id\":\"ses_old\",\"title\":\"Old\",\"directory\":\"/Users/me/shop\",\"updated\":900000,\"busy\":1,\"idle\":2,\"cost\":0.0,\"input\":1,\"output\":1}"
+    let new = "{\"id\":\"ses_new\",\"title\":\"New\",\"directory\":\"/Users/me/shop\",\"updated\":1500000,\"busy\":5,\"idle\":2,\"cost\":0.5,\"input\":100,\"output\":10}"
+    add_opencode(mut rows, "[${old}]", 1_600_000)
+    assert rows[0].name == "" && rows[0].status == .Running
+    add_opencode(mut rows, "[${new},${old}]", 1_600_000)
+    assert rows[0].name == "New" && rows[0].id == "ses_new" && rows[0].status == .Working
+    assert rows[0].quiet_s == .Some(100) && rows[0].usage.short() == "≈$0.50"
+}
+
+test "only plain ids reach a query" {
+    assert opencode_preview_sql("a' or 1=1 --") == "" && opencode_preview_sql("ses_1").contains("'ses_1'")
+}
+
+test "home is shortened only at a folder boundary" {
+    assert short_folder("/Users/me", "/Users/me/a") == "~/a" && short_folder("/Users/me", "/Users/meg") == "/Users/meg"
+}
+
+test "options" {
+    let .Some(o) = parse_args(["--idle-hours", "5"]) else { assert false; return }
+    assert o.idle_hours == 5 && !o.once
+    assert parse_args(["--idle-hours"]) is .None && parse_args(["--idle-hours", "0"]) is .None && parse_args(["--help"]) is .None
+}

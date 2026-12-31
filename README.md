@@ -1,6 +1,6 @@
 # blood-agents
 
-Shows the AI agent sessions running on your computer, such as Claude Code, Codex and Ollama, in one terminal screen on macOS, Linux and Windows. It only reads information, and sends nothing off your computer.
+Shows the AI agent sessions running on your computer, such as Claude Code, Codex and Ollama, in one terminal screen on macOS, Linux and Windows. It can also stop them, and tell you when one finishes. It sends nothing off your computer.
 
 Written in [Blood](https://github.com/anomalyco/blood).
 
@@ -30,23 +30,42 @@ It uses `curl` to ask Ollama which models are loaded.
 
 ## Use
 
-Run `blood-agents`. Sessions that need you come first, then the ones that are working. Use `↑` `↓` to move, `/` to filter and `q` to quit.
+Run `blood-agents`. Sessions that need you come first, then the ones that are working.
+
+| Key | Action |
+|---|---|
+| `↑` `↓` | Move |
+| `Enter` | Preview the last few messages |
+| `x` | Stop the session, after asking |
+| `X` | Stop every session idle for over 2 hours, after showing the list |
+| `c` | Copy the command that resumes the session |
+| `o` | Open its folder in your editor |
+| `n` | Turn notifications off or on |
+| `/` | Filter |
+| `q` | Quit |
 
 | Agent | What it shows |
 |---|---|
-| Claude Code | Working, idle or needs you, with the session's name and folder |
-| Codex | Working or idle, with its title and folder |
+| Claude Code | Working, idle or needs you, with the session's name, folder, tokens and estimated cost |
+| Codex | Working or idle, with its title, folder and tokens |
+| OpenCode | Working or idle, with its title, folder, tokens, and cost if OpenCode recorded one (needs `sqlite3`) |
 | Ollama | Models in memory, and `ollama run` chats |
-| Gemini, Cursor, Copilot, OpenCode, Aider, Goose, Amp, Crush, Qwen, Droid, Kiro, Hermes, Pi | That it is running, and its folder |
+| Gemini, Cursor, Copilot, Aider, Goose, Amp, Crush, Qwen, Droid, Kiro, Hermes, Pi | That it is running, and its folder |
 
 It doesn't show chats in desktop apps or on the web.
 
-Add `--once` to print one reading as text and exit.
+Add `--once` to print one reading as text and exit, or `--idle-hours 5` to change the 2 hours.
+
+- **Stopping:** the session is asked to quit, and you can force it if it doesn't within 5 seconds. Helper processes it leaves running are stopped too. It stays in the list as "stopped" until you quit, so you can still copy its resume command. For a loaded Ollama model, stopping unloads the model.
+- **Notifications:** these come only while `blood-agents` is open, when a session finishes or needs you. Linux needs `notify-send`.
+- **Cost:** for Claude Code this is an estimate from Anthropic's API prices on 31 December 2026. On a subscription you don't pay it per session.
+- **Editor:** `o` uses the editor the session runs in, then VS Code, Cursor or Zed. Set `BLOOD_AGENTS_EDITOR` to choose another.
+- **Copying on Linux** needs `wl-copy`, `xclip` or `xsel`.
 
 ## Differences between systems
 
 - **Linux:** CPU is each process's average since it started, because that is what `ps` reports.
-- **Windows:** the list refreshes every 5 seconds instead of 2. Folders appear only for Claude Code, and Codex shows as "running", without its title.
+- **Windows:** the list refreshes every 5 seconds instead of 2. Folders appear only for Claude Code, and Codex shows as "running", without its title. Stopping is always forced, because Windows has no way to ask.
 
 ## Build from source
 

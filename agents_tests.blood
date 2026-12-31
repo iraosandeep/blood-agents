@@ -7,7 +7,7 @@ const ARGUMENTS: str = "  201 /Users/me/Library/Application Support/Zed/claude -
 const NOW: i64 = 1_800_000_000_000
 
 fn claude_file(status: str) -> ClaudeSession {
-    ClaudeSession { pid: 201, cwd: "/Users/me/shop", name: .Some("Fix the cart"), status: .Some(status.clone()), updatedAt: .Some(NOW - 90_000), version: .Some("2.1") }
+    ClaudeSession { pid: 201, cwd: "/Users/me/shop", name: .Some("Fix the cart"), status: .Some(status.clone()), updatedAt: .Some(NOW - 90_000), version: .Some("2.1"), sessionId: .Some("abc-1") }
 }
 
 fn found(status: str) -> Vec<Session> {
@@ -44,7 +44,7 @@ test "a waiting session is marked, and an unknown status is only running" {
 }
 
 test "a session file for a process that is not claude is ignored" {
-    let stale = ClaudeSession { pid: 100, cwd: "/old", name: .Some("Old"), status: .Some("busy"), updatedAt: .None, version: .None }
+    let stale = ClaudeSession { pid: 100, cwd: "/old", name: .Some("Old"), status: .Some("busy"), updatedAt: .None, version: .None, sessionId: .None }
     for r in find_sessions(agents.lib.parse_unix_processes(LISTING, ARGUMENTS, false), [stale], NOW) { assert r.name != "Old" }
 }
 
@@ -79,7 +79,7 @@ test "durations" {
 }
 
 test "the highlight follows its session when the order changes" {
-    let s = State.new()
+    let s = State.new("", 7200)
     let _ = update(mut s, .Found { rows: [session("a"), session("b")] })
     let _ = on_event(mut s, .Key { code: terminal.KEY_DOWN, mods: 0, kind: terminal.KEY_PRESS })
     assert s.picked == "b"
@@ -88,7 +88,7 @@ test "the highlight follows its session when the order changes" {
 }
 
 test "the screen fits wide and narrow terminals" {
-    let s = State.new()
+    let s = State.new("", 7200)
     let _ = update(mut s, .Found { rows: found("waiting") })
     let app = tui.TestApp.new<Msg>(130, 24)
     app.draw { mut v => draw(mut s, mut v) }
@@ -99,7 +99,7 @@ test "the screen fits wide and narrow terminals" {
 }
 
 test "an empty list says so" {
-    let s = State.new()
+    let s = State.new("", 7200)
     let _ = update(mut s, .Found { rows: [] })
     let app = tui.TestApp.new<Msg>(80, 20)
     app.draw { mut v => draw(mut s, mut v) }

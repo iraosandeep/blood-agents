@@ -1,11 +1,18 @@
 /// Gathers live sessions from the process list, Claude's and Codex's own files, and Ollama's local API.
-/// It only reads, and nothing leaves this computer.
+/// This part only reads, and nothing leaves this computer.
 namespace agents
+
+/// Where to look, read from the environment once at the start.
+pub struct Places { pub home: str, pub opencode: str, pub editor: str }
 
 pub enum Msg {
     Found { rows: Vec<Session> },
     Failed { reason: str },
     Pick { row: u64 },
+    StopDone { stopped: Vec<Session>, ignored: Vec<Session>, skipped: u64, refused: u64, forced: bool },
+    Previewed { key: str, messages: Vec<Message> },
+    /// A short result to show at the bottom. An empty one changes nothing.
+    Note { text: str },
 }
 
 @derive(std.Json)
@@ -47,7 +54,12 @@ fn add_open_files(mut rows: Vec<Session>, home: str, now_ms: i64) needs { std.sy
             if f.pid != rows[i].pid { continue }
             if rows[i].folder.is_empty() { rows[i].folder = f.cwd.clone() }
             if rows[i].agent == "Codex" && !f.transcript.is_empty() {
-                rows[i].status = codex_status(agents.lib.tail(f.transcript, 1_048_576) ?? "")
+                let recent = agents.lib.tail(f.transcript, 1_048_576) ?? ""
+                rows[i].status = codex_status(recent)
+                rows[i].usage = codex_usage(recent)
+                rows[i].transcript = f.transcript.clone()
+                let stem = agents.lib.base_name(f.transcript).replace(".jsonl", "")
+                if stem.len() >= 36 { rows[i].id = stem[stem.len() - 36..stem.len()].clone() }
                 rows[i].name = codex_title(home, f.transcript)
                 let stat: Option<std.sys.Stat> = try std.sys.Fs.stat(f.transcript)
                 if stat is .Some(st) { rows[i].quiet_s = .Some(((now_ms - st.modified.ns / 1_000_000) / 1000).to_u64()) }
@@ -56,18 +68,69 @@ fn add_open_files(mut rows: Vec<Session>, home: str, now_ms: i64) needs { std.sy
     }
 }
 
-pub fn collect(home: str) -> Msg needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+/// Claude keeps each conversation in a folder named after the project, with every character other
+/// than a letter or digit replaced by `-`.
+fn claude_transcript(home: str, folder: str, id: str) -> str needs { std.sys.Fs } {
+    if !is_plain_id(id) { return "" }
+    let name = ""
+    for i in 0..folder.len() {
+        let c = folder.byte(i)
+        if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' { name.push(folder[i..i + 1]) } else if c < 0x80 || c >= 0xc0 { name.push("-") }
+    }
+    let projects = std.path.join(home, ".claude/projects")
+    let expected = std.path.join(projects, "${name}/${id}.jsonl")
+    if std.sys.Fs.exists(expected) ?? false { return expected }
+    // A session that changed folder keeps the file it started with.
+    for e in std.sys.Fs.list(projects) ?? [] {
+        let path = std.path.join(projects, "${e.name}/${id}.jsonl")
+        if std.sys.Fs.exists(path) ?? false { return path }
+    }
+    ""
+}
+
+/// Every session with its status, or `.None` if the system would not list processes.
+fn gather(at: Places) -> Option<Vec<Session>> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let running = agents.lib.processes()
-    if running.is_empty() { return .Failed { reason: "could not list processes" } }
+    if running.is_empty() { return .None }
     let now_ms = std.time.wall_ns() / 1_000_000
-    let rows = find_sessions(running, read_claude(home), now_ms)
-    add_open_files(mut rows, home, now_ms)
+    let rows = find_sessions(running, read_claude(at.home), now_ms)
+    add_open_files(mut rows, at.home, now_ms)
+    for i in 0..rows.len() {
+        if rows[i].agent == "Claude Code" { rows[i].transcript = claude_transcript(at.home, rows[i].folder, rows[i].id) }
+    }
+    if (rows.any { r => r.agent == "OpenCode" }) { add_opencode(mut rows, query_opencode(at.opencode, OPENCODE_SESSIONS), now_ms) }
     // Asks over HTTP because the `ollama` command would start Ollama when it is closed.
     let models = agents.lib.output_of("curl", ["-s", "-m", "1", "http://127.0.0.1:11434/api/ps"], 2)
     if !models.is_empty() { for m in ollama_sessions(models) { rows.push(m.clone()) } }
-    for i in 0..rows.len() {
-        if !home.is_empty() && rows[i].folder.starts_with(home) { rows[i].folder = "~${rows[i].folder[home.len()..rows[i].folder.len()]}" }
-    }
     sort_sessions(mut rows)
-    .Found { rows: move rows }
+    .Some(rows)
+}
+
+/// Counts tokens in Claude transcripts, including those of subagents. `seen` remembers how far each
+/// file was read. The first count of a long session can take a moment, so `count_new` can put it off.
+fn add_claude_usage(mut rows: Vec<Session>, mut seen: Map<str, UsageFile>, count_new: bool) needs { std.sys.Fs } {
+    for i in 0..rows.len() {
+        if rows[i].agent != "Claude Code" || rows[i].transcript.is_empty() { continue }
+        let files = [rows[i].transcript.clone()].to_vec()
+        let extra = "${rows[i].transcript.replace(".jsonl", "")}/subagents"
+        for e in std.sys.Fs.list(extra) ?? [] { if e.name.ends_with(".jsonl") { files.push(std.path.join(extra, e.name)) } }
+        for path in files {
+            let f = seen.remove(path) ?? UsageFile {}
+            // A file that can't be read now keeps its count and is tried again on the next refresh.
+            if count_new { let _ = try f.read_new(path) }
+            rows[i].usage = rows[i].usage.plus(f.total)
+            seen.insert(path.clone(), move f)
+        }
+    }
+}
+
+pub fn collect(at: Places, mut seen: Map<str, UsageFile>, count_new: bool) -> Msg needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    match gather(at) {
+        .Some(rows) => {
+            let out = rows.clone()
+            add_claude_usage(mut out, mut seen, count_new)
+            .Found { rows: move out }
+        }
+        .None => .Failed { reason: "could not list processes" },
+    }
 }

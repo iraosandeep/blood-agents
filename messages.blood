@@ -1,0 +1,65 @@
+/// Reads the last few messages of a session for the preview.
+namespace agents
+
+@derive(Eq, Show)
+pub struct Message { pub from_user: bool, pub text: str }
+
+/// Agents add their own notes to a conversation as tagged blocks, which the user never wrote.
+fn is_typed(text: str) -> bool {
+    let t = text.trim()
+    !t.is_empty() && !t.starts_with("<") && !t.starts_with("# AGENTS.md")
+}
+
+fn add_text(mut out: Vec<Message>, from_user: bool, text: str) {
+    if is_typed(text) || !from_user && !text.trim().is_empty() { out.push(Message { from_user, text: text.trim() }) }
+}
+
+/// Adds the text in `content`, which is either a string or a list of typed blocks.
+fn add_content(mut out: Vec<Message>, from_user: bool, content: std.json.Cursor) fails { std.json.Bad } {
+    if content.kind()? is .Str { return add_text(mut out, from_user, content.as_str()?) }
+    let items = content
+    while items.next_elem()? is .Some(block) {
+        let kind = block.str_or("type", "")?
+        if kind == "text" || kind == "input_text" || kind == "output_text" { add_text(mut out, from_user, block.str_or("text", "")?) }
+    }
+}
+
+fn read_claude_line(mut out: Vec<Message>, line: str) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(line)
+    let kind = c.str_or("type", "")?
+    if kind != "user" && kind != "assistant" { return }
+    if (c.bool_or("isMeta", false) ?? false) || (c.bool_or("isSidechain", false) ?? false) { return }
+    add_content(mut out, kind == "user", c.field("message")?.field("content")?)?
+}
+
+fn read_codex_line(mut out: Vec<Message>, line: str) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(line)
+    if c.str_or("type", "")? != "response_item" { return }
+    let p = c.field("payload")?
+    if p.str_or("type", "")? != "message" { return }
+    let role = p.str_or("role", "")?
+    if role == "user" || role == "assistant" { add_content(mut out, role == "user", p.field("content")?)? }
+}
+
+/// The last `keep` messages in a transcript, oldest first. Lines it can't read are skipped.
+pub fn last_messages(transcript: str, codex: bool, keep: u64) -> Vec<Message> {
+    let all: Vec<Message> = []
+    for line in transcript.lines() {
+        let _ = if codex { try read_codex_line(mut all, line) } else { try read_claude_line(mut all, line) }
+    }
+    let out: Vec<Message> = []
+    for i in all.len().saturating_sub(keep)..all.len() { out.push(all[i].clone()) }
+    out
+}
+
+@derive(std.Json)
+struct OpenCodeText { role: str, text: str }
+
+/// Turns OpenCode's newest-first rows into messages, oldest first.
+fn opencode_messages(json: str) -> Vec<Message> {
+    let rows = std.json.decode<Vec<OpenCodeText>>(json) ?? []
+    let out: Vec<Message> = []
+    for r in rows { add_text(mut out, r.role == "user", r.text) }
+    out.reverse()
+    out
+}

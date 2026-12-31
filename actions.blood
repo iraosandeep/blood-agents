@@ -1,0 +1,185 @@
+/// What the keys do outside the screen: stop sessions, copy, notify, preview and open folders.
+namespace agents
+
+pub enum Job {
+    /// With `idle_for_s`, each session is stopped only if it is still that idle.
+    Stop { targets: Vec<Session>, force: bool, idle_for_s: Option<u64> },
+    Preview { session: Session },
+    Open { folder: str, host: str },
+    Copy { text: str },
+    Notify { title: str, body: str },
+}
+
+const SIGKILL: i32 = 9
+
+/// A process id can be reused, so a process counts as the same one only if it also started at the
+/// same time. `ps` reports whole seconds, which is why this allows a small difference.
+fn is_same(p: agents.lib.Process, started_s: i64, now_s: i64) -> bool {
+    let start = now_s - p.age_s.to_i64()
+    start - started_s <= 3 && started_s - start <= 3
+}
+
+/// Processes below `root`, leaving out other sessions with everything they started, and `me`.
+fn helpers_of(all: Vec<agents.lib.Process>, root: u64, sessions: Vec<u64>, me: u64) -> Vec<agents.lib.Process> {
+    let parent_of: Map<u64, u64> = Map.new()
+    for p in all { parent_of.insert(p.pid, p.parent) }
+    let out: Vec<agents.lib.Process> = []
+    for p in all {
+        if p.pid == root || p.pid == me { continue }
+        let at = p.pid
+        for _ in 0..64u64 {
+            if at == root { out.push(p.clone()); break }
+            if sessions.contains(at) { break }
+            let .Some(up) = parent_of.lookup(at) else { break }
+            at = up
+        }
+    }
+    out
+}
+
+fn signal(pid: u64, sig: i32) -> bool needs { std.sys.Process } {
+    if pid <= 1 { return false }
+    try { std.sys.Process.kill(pid, sig)?; true } catch { std.os.Errno { .. } => false }
+}
+
+fn now_s() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000_000 }
+
+fn is_running(pid: u64, started_s: i64) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let all = agents.lib.processes()
+    let now = now_s()
+    all.any { p => p.pid == pid && is_same(p, started_s, now) }
+}
+
+@derive(Copy, Eq, Show)
+enum Outcome { Stopped, Ignored, Refused, Changed }
+
+fn unload_model(name: str) -> Outcome needs { std.sys.Process } {
+    let body = "{\"model\":${std.json.encode(name)},\"keep_alive\":0}"
+    match agents.lib.capture("curl", ["-sf", "-m", "10", "-X", "POST", "-H", "Content-Type: application/json", "-d", body, "http://127.0.0.1:11434/api/generate"], 12) {
+        .Ok(out) => if out.status is .Code { code: 0 } { .Stopped } else { .Refused },
+        .Err(_) => .Refused,
+    }
+}
+
+/// Asks a session to quit and waits up to 5 seconds, then stops helpers it left behind.
+fn stop_one(s: Session, force: bool) -> Outcome needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    if s.pid == 0 { return unload_model(s.name) }
+    let all = agents.lib.processes()
+    let now = now_s()
+    let sessions: Vec<u64> = []
+    let found = false
+    for p in all {
+        let label = classify(p.command, p.arguments)
+        if !label.is_empty() { sessions.push(p.pid) }
+        if p.pid == s.pid && label == s.agent && is_same(p, s.started_s, now) { found = true }
+    }
+    if !found { return .Changed }
+    let helpers = helpers_of(all, s.pid, sessions, std.sys.Process.pid().to_u64())
+    if !signal(s.pid, if force { SIGKILL } else { std.os.SIGTERM }) { return .Refused }
+    let gone = false
+    for _ in 0..10u64 {
+        if !(try { std.tasks.sleep(std.time.millis(500))?; true } catch { std.tasks.Cancelled { .. } => false }) { break }
+        if !is_running(s.pid, s.started_s) { gone = true; break }
+    }
+    if !gone { return .Ignored }
+    let left = agents.lib.processes()
+    let later = now_s()
+    for h in helpers {
+        let start = now - h.age_s.to_i64()
+        if (left.any { p => p.pid == h.pid && p.command == h.command && is_same(p, start, later) }) { let _ = signal(h.pid, std.os.SIGTERM) }
+    }
+    .Stopped
+}
+
+fn stop(targets: Vec<Session>, force: bool, idle_for_s: Option<u64>, at: Places) -> Msg needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let current = if idle_for_s is .None { targets.clone() } else { gather(at) ?? [] }
+    let stopped: Vec<Session> = []
+    let ignored: Vec<Session> = []
+    let skipped: u64 = 0
+    let refused: u64 = 0
+    for t in targets {
+        if idle_for_s is .Some(limit) {
+            if !(current.any { c => c.key == t.key && is_idle_for(c, limit) }) { skipped += 1; continue }
+        }
+        match stop_one(t, force) {
+            .Stopped => { stopped.push(t.clone()) }
+            .Ignored => { ignored.push(t.clone()) }
+            .Refused => { refused += 1 }
+            .Changed => { skipped += 1 }
+        }
+    }
+    .StopDone { stopped, ignored, skipped, refused, forced: force }
+}
+
+/// Sends text to a program's input. Returns false if the program is missing or fails.
+fn feed(program: str, args: Vec<str>, text: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    // `xclip` stays running to serve the clipboard, so waiting for its output would never end.
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    std.sys.timeout(mut cmd, 5_000_000_000)
+    try {
+        let child = std.sys.spawn_stdin(cmd)?
+        let wrote = try { child.write_all(text)?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.PipeChild.close_exit(move child)? is .Code { code: 0 } && wrote
+    } catch { std.sys.IoError { .. } => false }
+}
+
+fn copy(text: str) -> bool needs { std.sys.Process } {
+    match std.os.target() {
+        .MacOs => feed("pbcopy", [], text),
+        .Windows => feed("clip", [], text),
+        _ => feed("wl-copy", [], text) || feed("xclip", ["-selection", "clipboard"], text) || feed("xsel", ["--clipboard", "--input"], text),
+    }
+}
+
+/// The text goes in as base64, so nothing in a session's title can run as PowerShell.
+fn windows_notification(title: str, body: str) -> str {
+    let t = std.enc.base64_str(std.bytes.of_str(title), .Standard)
+    let b = std.enc.base64_str(std.bytes.of_str(body), .Standard)
+    let script = r"Add-Type -AssemblyName System.Windows.Forms,System.Drawing;$d={[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($args[0]))};$n=New-Object Windows.Forms.NotifyIcon;$n.Icon=[Drawing.SystemIcons]::Information;$n.Visible=$true;$n.ShowBalloonTip(5000,(&$d 'TITLE'),(&$d 'BODY'),'Info');Start-Sleep 6;$n.Dispose()"
+    script.replace("TITLE", t).replace("BODY", b)
+}
+
+fn notify(title: str, body: str) needs { std.sys.Process } {
+    let _ = match std.os.target() {
+        // The text is passed as arguments, so it is never read as AppleScript.
+        .MacOs => agents.lib.capture("osascript", ["-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run", title.clone(), body.clone()], 10),
+        .Windows => agents.lib.capture("powershell", ["-NoProfile", "-NonInteractive", "-Command", windows_notification(title, body)], 20),
+        _ => agents.lib.capture("notify-send", ["--", title.clone(), body.clone()], 10),
+    }
+}
+
+/// Opens a folder in the editor the session runs in, or the first editor found, or the file manager.
+fn open_folder(folder: str, host: str, editor: str) -> str needs { std.sys.Process } {
+    let editors: Vec<str> = []
+    if !editor.is_empty() { editors.push(editor.clone()) }
+    let h = std.text.ascii_lower_str(host)
+    for e in ["zed", "code", "cursor"] { if h.starts_with(e) { editors.push(e.clone()) } }
+    for e in ["code", "cursor", "zed"] { editors.push(e.clone()) }
+    editors.push(match std.os.target() { .MacOs => "open", .Windows => "explorer", _ => "xdg-open" })
+    for e in editors {
+        if agents.lib.capture(e, [folder.clone()], 10) is .Ok(out) {
+            // Explorer reports 1 even when it works.
+            if out.status is .Code { code: 0 } || e == "explorer" { return "Opened in ${e}" }
+        }
+    }
+    "Could not open the folder"
+}
+
+fn preview(s: Session, at: Places) -> Vec<Message> needs { std.sys.Process, std.sys.Fs } {
+    if s.agent == "OpenCode" { return opencode_messages(query_opencode(at.opencode, opencode_preview_sql(s.id))) }
+    if s.transcript.is_empty() { return [] }
+    last_messages(agents.lib.tail(s.transcript, 4_194_304) ?? "", s.agent == "Codex", 12)
+}
+
+pub fn run_job(move job: Job, at: Places) -> Msg needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    match move job {
+        .Stop { targets, force, idle_for_s } => stop(targets, force, idle_for_s, at),
+        .Preview { session } => .Previewed { key: session.key.clone(), messages: preview(session, at) },
+        .Open { folder, host } => .Note { text: open_folder(folder, host, at.editor) },
+        .Copy { text } => .Note { text: if copy(text) { "Copied: ${text}" } else { "No clipboard program found. Run: ${text}" } },
+        .Notify { title, body } => { notify(title, body); .Note { text: "" } }
+    }
+}

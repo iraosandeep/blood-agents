@@ -1,0 +1,145 @@
+/// Token counts, and what they would cost at Claude's published API prices.
+namespace agents
+
+/// Money is in billionths of a dollar, so the smallest price per token is still a whole number.
+@derive(Copy, Eq, Show)
+pub struct Usage {
+    /// Includes tokens read from and written to the prompt cache.
+    pub input: u64 = 0,
+    pub output: u64 = 0,
+    pub cost_nano: u64 = 0,
+    /// Tokens from models with no known price. The cost is hidden when there are any.
+    pub unpriced: u64 = 0,
+}
+
+pub fn Usage.is_empty(u: Usage) -> bool { u.input + u.output == 0 }
+
+fn Usage.plus(a: Usage, b: Usage) -> Usage {
+    Usage { input: a.input + b.input, output: a.output + b.output, cost_nano: a.cost_nano + b.cost_nano, unpriced: a.unpriced + b.unpriced }
+}
+
+fn Usage.minus(a: Usage, b: Usage) -> Usage {
+    Usage { input: a.input - b.input, output: a.output - b.output, cost_nano: a.cost_nano - b.cost_nano, unpriced: a.unpriced - b.unpriced }
+}
+
+/// How far a transcript has been counted, so that each refresh reads only what is new.
+pub struct UsageFile { offset: u64 = 0, total: Usage = Usage {}, last_id: str = "", last: Usage = Usage {} }
+
+struct Reply { id: str, usage: Usage }
+
+@derive(Copy)
+struct Price { input: u64, cache_read: u64 }
+
+/// Prices per token in billionths of a dollar, from platform.claude.com/docs/en/about-claude/pricing
+/// on 31 December 2026. Every model's output costs 5 times its input. Cache writes cost 1.25 times
+/// the input price for 5 minutes and 2 times for an hour.
+fn price_of(model: str, prompt: u64) -> Option<Price> {
+    // More specific names come first: "claude-opus-5" also starts "claude-opus-5-6".
+    if model.starts_with("claude-opus-5-6") || model.starts_with("claude-opus-5-5") { return .Some(Price { input: 4000, cache_read: 200 }) }
+    if model.starts_with("claude-opus-5") || model.starts_with("claude-opus-4-8") || model.starts_with("claude-opus-4-7") || model.starts_with("claude-opus-4-6") || model.starts_with("claude-opus-4-5") {
+        return .Some(Price { input: 5000, cache_read: 500 })
+    }
+    if model.starts_with("claude-sonnet-5-6") || model.starts_with("claude-sonnet-5-5") { return .Some(Price { input: 2000, cache_read: 100 }) }
+    if model.starts_with("claude-sonnet-5") { return .Some(Price { input: 2000, cache_read: 200 }) }
+    if model.starts_with("claude-sonnet-4") { return .Some(Price { input: 3000, cache_read: 300 }) }
+    if model.starts_with("claude-fable-5-2") { return .Some(Price { input: 8000, cache_read: 200 }) }
+    if model.starts_with("claude-fable-5-1") { return .Some(Price { input: 10_000, cache_read: 250 }) }
+    if model.starts_with("claude-fable-5") { return .Some(Price { input: 10_000, cache_read: 1000 }) }
+    if model.starts_with("claude-haiku-5-5") {
+        return .Some(if prompt > 100_000 { Price { input: 500, cache_read: 50 } } else { Price { input: 100, cache_read: 10 } })
+    }
+    if model.starts_with("claude-haiku-4-5") { return .Some(Price { input: 1000, cache_read: 100 }) }
+    .None
+}
+
+fn read_reply(line: str) -> Reply fails { std.json.Bad } {
+    let message = std.json.Cursor.new(line).field("message")?
+    let model = message.str_or("model", "")?
+    let u = message.field("usage")?
+    let fresh = u.u64_or("input_tokens", 0)?
+    let output = u.u64_or("output_tokens", 0)?
+    let read = u.u64_or("cache_read_input_tokens", 0)?
+    let written = u.u64_or("cache_creation_input_tokens", 0)?
+    let hour: u64 = 0
+    if u.opt_field("cache_creation")? is .Some(c) { hour = c.u64_or("ephemeral_1h_input_tokens", 0) ?? 0 }
+    let short = written.saturating_sub(hour)
+    let input = fresh + read + written
+    let fast = (u.str_or("speed", "") ?? "") == "fast"
+    let usage = match price_of(model, input) {
+        .Some(p) => Usage {
+            input,
+            output,
+            cost_nano: (fresh * p.input + read * p.cache_read + short * p.input * 5 / 4 + hour * p.input * 2 + output * p.input * 5) * (if fast { 2 } else { 1 }),
+        },
+        .None => Usage { input, output, unpriced: input + output },
+    }
+    Reply { id: message.str_or("id", "")?, usage }
+}
+
+/// Counts one transcript line. Claude writes a reply as several lines that repeat its usage, so a
+/// line with the same id replaces the one before it.
+fn UsageFile.add_line(mut f: UsageFile, line: str) {
+    if !line.contains("\"usage\"") || !line.contains("\"type\":\"assistant\"") { return }
+    let reply: Option<Reply> = try read_reply(line)
+    if reply is .Some(r) {
+        if !r.id.is_empty() && r.id == f.last_id { f.total = f.total.minus(f.last) }
+        f.total = f.total.plus(r.usage)
+        f.last = r.usage
+        f.last_id = r.id.clone()
+    }
+}
+
+/// Counts what has been added to a transcript since the last call.
+fn UsageFile.read_new(mut f: UsageFile, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = std.sys.Fs.stat(path)?.len
+    if size < f.offset { f = UsageFile {} }
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let step: u64 = 4_194_304
+    while f.offset < size {
+        let want = std.num.min(size - f.offset, step)
+        let bytes = std.sys.Fs.read_exact_at(fd, f.offset, want)?
+        match std.bytes.rfind_byte(bytes, '\n') {
+            .Some(end) => {
+                for line in std.text.from_utf8_lossy(bytes[0..end]).lines() { f.add_line(line) }
+                f.offset += end + 1
+            }
+            // A line longer than one step, or one that is still being written.
+            .None => { if want < step { return } else { step *= 4 } }
+        }
+    }
+}
+
+/// The running total in the last `token_count` line of a Codex transcript.
+pub fn codex_usage(transcript: str) -> Usage {
+    let found = Usage {}
+    for line in transcript.lines() {
+        if !line.contains("\"token_count\"") { continue }
+        let u: Option<Usage> = try read_codex(line)
+        if u is .Some(x) { found = x }
+    }
+    found
+}
+
+fn read_codex(line: str) -> Usage fails { std.json.Bad } {
+    let total = std.json.Cursor.new(line).field("payload")?.field("info")?.field("total_token_usage")?
+    let input = total.u64_or("input_tokens", 0)?
+    let output = total.u64_or("output_tokens", 0)?
+    Usage { input, output, unpriced: input + output }
+}
+
+pub fn format_count(n: u64) -> str {
+    if n >= 1_000_000 { "${n / 1_000_000}.${n % 1_000_000 / 100_000}M" } else if n >= 1000 { "${n / 1000}k" } else { "${n}" }
+}
+
+pub fn format_cost(nano: u64) -> str {
+    let cents = (nano + 5_000_000) / 10_000_000
+    "$$${cents / 100}.${cents % 100 / 10}${cents % 10}"
+}
+
+/// The cost when it is known, otherwise the number of tokens.
+pub fn Usage.short(u: Usage) -> str {
+    if u.is_empty() { "–" }
+    else if u.unpriced == 0 && u.cost_nano > 0 { "≈${format_cost(u.cost_nano)}" }
+    else { "${format_count(u.input + u.output)} tok" }
+}

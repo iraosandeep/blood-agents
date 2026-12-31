@@ -1,45 +1,106 @@
 /// Shows every AI agent session running on this computer: Claude Code, Codex, Ollama and others.
 namespace agents
 
+const USAGE: str = "usage: blood-agents [--once] [--idle-hours N]\n\nShows every AI agent session running on this computer, and can stop them.\n--once          prints them as text and exits\n--idle-hours N  how long a session must be idle before X stops it (default: 2)\n"
+
+@derive(Copy)
+struct Options { once: bool, idle_hours: u64 }
+
+/// `.None` means the arguments were wrong or asked for help.
+fn parse_args(args: Vec<str>) -> Option<Options> {
+    let o = Options { once: false, idle_hours: 2 }
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--once" {
+            o.once = true
+        } else if args[i] == "--idle-hours" && i + 1 < args.len() {
+            let .Some(n) = agents.lib.number(args[i + 1]) else { return .None }
+            if n == 0 || n > 10_000 { return .None }
+            o.idle_hours = n
+            i += 1
+        } else {
+            return .None
+        }
+        i += 1
+    }
+    .Some(o)
+}
+
 fn post(inbox: std.sync.Channel<Msg>, waker: terminal.Waker, move msg: Msg) -> bool needs { terminal.TermWakeSys } {
     if inbox.try_send(move msg) is .Err(.Closed { .. }) { return false }
     let _ = waker.wake()
     true
 }
 
+/// Refreshes the list until the screen closes. The first list goes out before tokens are counted.
+fn watch(inbox: std.sync.Channel<Msg>, waker: terminal.Waker, at: Places) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, terminal.TermWakeSys } {
+    let seen: Map<str, UsageFile> = Map.new()
+    if !post(inbox, waker, collect(at, mut seen, false)) { return }
+    while post(inbox, waker, collect(at, mut seen, true)) && agents.lib.pause(agents.lib.process_interval()) {}
+}
+
+/// Runs actions until the screen closes.
+fn work(jobs: std.sync.Channel<Job>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker, at: Places) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, terminal.TermWakeSys } {
+    loop {
+        let next: Option<Job> = try jobs.recv()
+        match move next {
+            .Some(job) => { if !post(inbox, waker, run_job(move job, at)) { return } }
+            .None => { return }
+        }
+    }
+}
+
+fn send_jobs(mut s: State, jobs: std.sync.Channel<Job>) {
+    for j in s.jobs { let _ = jobs.try_send(j.clone()) }
+    s.jobs.clear()
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
-        let args = std.os.args()
-        let home = std.sys.home_dir() ?? ""
-        if args.len() == 1 && args[0] == "--once" {
-            let s = State.new()
-            let _ = update(mut s, collect(home))
-            let written = try { std.sys.Stdio.write_out(as_text(s))?; true } catch { std.sys.IoError { .. } => false }
-            return if written && s.error.is_empty() { 0 } else { 1 }
-        }
-        if !args.is_empty() {
-            std.sys.Stdio.eprintln("usage: blood-agents [--once]\n\nShows every AI agent session running on this computer.\n--once prints them as text and exits.")
+        let .Some(options) = parse_args(std.os.args()) else {
+            std.sys.Stdio.eprintln(USAGE)
             return 2
+        }
+        let home = std.sys.home_dir() ?? ""
+        let data = std.sys.Env.var_non_empty("XDG_DATA_HOME") ?? std.path.join(home, ".local/share")
+        let at = Places {
+            home: home.clone(),
+            opencode: std.path.join(data, "opencode/opencode.db"),
+            editor: std.sys.Env.var("BLOOD_AGENTS_EDITOR") ?? "",
+        }
+        let state = State.new(home, options.idle_hours * 3600)
+        if options.once {
+            let seen: Map<str, UsageFile> = Map.new()
+            let _ = update(mut state, collect(at, mut seen, true))
+            let written = try { std.sys.Stdio.write_out(as_text(state))?; true } catch { std.sys.IoError { .. } => false }
+            return if written && state.error.is_empty() { 0 } else { 1 }
         }
         let config = tui.RunConfig { title: "AI agents" }
         let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
         let wake = terminal.WakeChannel.open()
         defer terminal.WakeChannel.close(move wake)
         let waker = wake.waker()
-        let inbox = std.sync.Channel.new<Msg>(8)
+        let inbox = std.sync.Channel.new<Msg>(64)
         defer std.sync.Channel.release(move inbox)
-        let state = State.new()
+        let jobs = std.sync.Channel.new<Job>(64)
+        defer std.sync.Channel.release(move jobs)
         let status: i32 = 1
         scope {
-            let sampler = fork { while post(inbox, waker, collect(home)) && agents.lib.pause(agents.lib.process_interval()) {} }
+            let watcher = fork { watch(inbox, waker, at) }
+            // Two workers, so a preview still opens while a session is being stopped.
+            let first = fork { work(jobs, inbox, waker, at) }
+            let second = fork { work(jobs, inbox, waker, at) }
             status = tui.run(
                 mut rt, mut state, config, wake, inbox,
                 { mut s, mut v => draw(mut s, mut v) },
-                { mut s, move msg => update(mut s, move msg) },
-                { mut s, ev, _ => on_event(mut s, ev) },
+                { mut s, move msg => let a = update(mut s, move msg); send_jobs(mut s, jobs); a },
+                { mut s, ev, _ => let a = on_event(mut s, ev); send_jobs(mut s, jobs); a },
             )
             std.sync.Channel.close(inbox)
-            std.tasks.Task.cancel(move sampler)
+            std.sync.Channel.close(jobs)
+            std.tasks.Task.cancel(move watcher)
+            std.tasks.Task.cancel(move first)
+            std.tasks.Task.cancel(move second)
         }
         if status == 0 { 0 } else { 1 }
     }

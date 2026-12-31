@@ -1,0 +1,61 @@
+/// Reads titles, status and tokens from OpenCode's database. It uses the `sqlite3` program in
+/// read-only mode, so it can't change or damage a database that OpenCode has open.
+namespace agents
+
+@derive(std.Json)
+struct OpenCodeSession {
+    id: str,
+    title: Option<str>,
+    directory: str,
+    updated: i64,
+    busy: i64,
+    idle: i64,
+    cost: f64,
+    input: u64,
+    output: u64,
+}
+
+const OPENCODE_SESSIONS: str = "select id, title, directory, time_updated as updated, coalesce(time_busy,0) as busy, coalesce(time_idle,0) as idle, cost, tokens_input+tokens_cache_read+tokens_cache_write as input, tokens_output+tokens_reasoning as output from session_v2 where parent_id is null and time_archived is null order by time_updated desc limit 100"
+
+/// Only letters, digits, `_` and `-`, so an id is safe inside a query or a shell command.
+fn is_plain_id(id: str) -> bool {
+    if id.is_empty() { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-') { return false }
+    }
+    true
+}
+
+fn opencode_preview_sql(id: str) -> str {
+    if !is_plain_id(id) { return "" }
+    "select role, text from (select 'user' as role, json_extract(data,'$.text') as text, time_created as t from session_message where session_id='${id}' and type='user' union all select 'assistant', json_extract(data,'$.text'), time_created from session_part where session_id='${id}' and type='text') where text is not null order by t desc limit 12"
+}
+
+fn query_opencode(file: str, sql: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    if sql.is_empty() { return "" }
+    if !(std.sys.Fs.exists(file) ?? false) { return "" }
+    agents.lib.output_of("sqlite3", ["-readonly", "-json", "-cmd", ".timeout 500", file.clone(), sql.clone()], 5)
+}
+
+/// Matches OpenCode's saved sessions to its running programs. The database doesn't say which program
+/// has a session open, so this takes the newest one used in the same folder since the program
+/// started. With two programs in one folder, their titles could be swapped.
+fn add_opencode(mut rows: Vec<Session>, json: str, now_ms: i64) {
+    let saved = std.json.decode<Vec<OpenCodeSession>>(json) ?? []
+    let used: Set<str> = Set.new()
+    for i in 0..rows.len() {
+        if rows[i].agent != "OpenCode" || !rows[i].name.is_empty() { continue }
+        for s in saved {
+            if s.directory != rows[i].folder || s.updated / 1000 + 3 < rows[i].started_s || used.contains(s.id) { continue }
+            let _ = used.insert(s.id.clone())
+            rows[i].id = s.id.clone()
+            rows[i].name = s.title.clone() ?? ""
+            rows[i].status = if s.busy > s.idle { .Working } else { .Idle }
+            rows[i].quiet_s = .Some(if now_ms > s.updated { ((now_ms - s.updated) / 1000).to_u64() } else { 0 })
+            let nano = if s.cost > 0.0 { (s.cost * 1000000000.0).to_u64() } else { 0 }
+            rows[i].usage = Usage { input: s.input, output: s.output, cost_nano: nano, unpriced: if nano == 0 { s.input + s.output } else { 0 } }
+            break
+        }
+    }
+}

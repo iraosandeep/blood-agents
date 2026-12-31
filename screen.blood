@@ -1,6 +1,14 @@
 /// What the agents screen shows and what each key does.
 namespace agents
 
+pub enum Dialog {
+    Closed,
+    /// `idle_for_s` is set when stopping every idle session, and `force` after one ignored a request.
+    Confirm { targets: Vec<Session>, force: bool, idle_for_s: Option<u64> },
+    /// `up` is how many lines the preview is scrolled up from its end.
+    Preview { session: Session, messages: Vec<Message>, loaded: bool, up: u64 },
+}
+
 pub struct State {
     pub rows: Vec<Session>,
     pub loaded: bool,
@@ -11,10 +19,46 @@ pub struct State {
     pub filter: str,
     pub filtering: bool,
     pub view_rows: u64,
+    pub home: str,
+    /// Sessions stopped from here. They stay listed so that they can still be resumed.
+    pub stopped: Vec<Session>,
+    pub dialog: Dialog,
+    /// The result of the last action. The next key press clears it.
+    pub note: str,
+    pub notify: bool,
+    /// How long a session must be idle before "stop idle" includes it.
+    pub idle_limit_s: u64,
+    /// Work for the background, sent after each update.
+    pub jobs: Vec<Job>,
 }
 
-pub fn State.new() -> State {
-    State { rows: [], loaded: false, error: "", table: tui.kit.TableState.new(), picked: "", filter: "", filtering: false, view_rows: 10 }
+pub fn State.new(home: str, idle_limit_s: u64) -> State {
+    State {
+        rows: [], loaded: false, error: "", table: tui.kit.TableState.new(), picked: "", filter: "", filtering: false, view_rows: 10,
+        home: home.clone(), stopped: [], dialog: .Closed, note: "", notify: true, idle_limit_s, jobs: [],
+    }
+}
+
+/// Shortens the home folder to `~`.
+fn short_folder(home: str, folder: str) -> str {
+    if home.is_empty() || folder != home && !folder.starts_with("${home}/") && !folder.starts_with("${home}\\") { return folder.clone() }
+    "~${folder[home.len()..folder.len()]}"
+}
+
+fn title_of(r: Session) -> str { if r.name.is_empty() { "(untitled)" } else { r.name.clone() } }
+
+/// The command that reopens a conversation, or `""` if this agent has none.
+pub fn resume_command(r: Session, windows: bool) -> str {
+    if !is_plain_id(r.id) { return "" }
+    let run = match r.agent {
+        "Claude Code" => "claude --resume ${r.id}",
+        "Codex" => "codex resume ${r.id}",
+        "OpenCode" => "opencode --session ${r.id}",
+        _ => { return "" }
+    }
+    if r.folder.is_empty() { run }
+    else if windows { "cd '${r.folder.replace("'", "''")}'; ${run}" }
+    else { "cd '${r.folder.replace("'", "'\\''")}' && ${run}" }
 }
 
 fn visible(s: State) -> Vec<u64> {
@@ -44,23 +88,150 @@ fn restore(mut s: State) {
     remember(mut s)
 }
 
+/// Queues a notification for each session that finished or started waiting since the last refresh.
+fn announce(mut s: State, rows: Vec<Session>) {
+    if !s.loaded || !s.notify { return }
+    for r in rows {
+        for old in s.rows {
+            if old.key != r.key || old.status == r.status { continue }
+            if r.status is .Waiting {
+                s.jobs.push(.Notify { title: "${r.agent} needs you", body: title_of(r) })
+            } else if r.status is .Idle && (old.status is .Working || old.status is .Waiting) {
+                s.jobs.push(.Notify { title: "${r.agent} finished", body: title_of(r) })
+            }
+        }
+    }
+}
+
+/// Adds back the sessions stopped from here, except any that were resumed.
+fn with_stopped(mut s: State, move rows: Vec<Session>) -> Vec<Session> {
+    let out = rows
+    let kept: Vec<Session> = []
+    for old in s.stopped {
+        let live = false
+        for r in out { if r.id == old.id || r.key == old.key { live = true } }
+        if !live { kept.push(old.clone()) }
+    }
+    for old in kept { out.push(old.clone()) }
+    s.stopped = kept
+    out
+}
+
+fn sessions_text(n: u64) -> str { "${n} ${if n == 1 { "session" } else { "sessions" }}" }
+
 pub fn update(mut s: State, move msg: Msg) -> tui.Action {
     match move msg {
         .Found { rows } => {
-            s.rows = rows
+            announce(mut s, rows)
+            s.rows = with_stopped(mut s, rows)
             s.loaded = true
             s.error = ""
+            if s.dialog is .Preview { session, .. } { s.jobs.push(.Preview { session: session.clone() }) }
             restore(mut s)
         }
         .Failed { reason } => { s.error = reason; s.loaded = true }
         .Pick { row } => {
+            if !(s.dialog is .Closed) { return .None }
             let n = visible(s).len()
             let rows = s.view_rows
             s.table.select(row, n, rows)
             remember(mut s)
         }
+        .StopDone { stopped, ignored, skipped, refused, forced } => {
+            let live: Vec<Session> = []
+            for r in s.rows { if r.status != .Stopped && !(stopped.any { x => x.key == r.key }) { live.push(r.clone()) } }
+            for x in stopped {
+                let gone = x.clone()
+                gone.status = .Stopped
+                gone.cpu_tenths = 0
+                gone.memory_kb = 0
+                gone.helpers = 0
+                if !resume_command(gone, false).is_empty() { s.stopped.push(move gone) }
+            }
+            s.rows = with_stopped(mut s, live)
+            let parts: Vec<str> = []
+            if stopped.len() > 0 { parts.push("Stopped ${sessions_text(stopped.len())}") }
+            if skipped > 0 { parts.push("Left ${sessions_text(skipped)} alone: it changed or already ended") }
+            if refused > 0 { parts.push("Not allowed to stop ${sessions_text(refused)}") }
+            if ignored.len() > 0 { parts.push("${sessions_text(ignored.len())} did not quit") }
+            s.note = std.text.join(parts, " · ")
+            if ignored.len() > 0 && !forced && s.dialog is .Closed { s.dialog = .Confirm { targets: ignored, force: true, idle_for_s: .None } }
+            restore(mut s)
+        }
+        .Previewed { key, messages } => {
+            let up: u64 = 0
+            let session: Option<Session> = .None
+            if s.dialog is .Preview { session: open, up: at, .. } {
+                if open.key == key { session = .Some(open.clone()); up = at }
+            }
+            if session is .Some(open) { s.dialog = .Preview { session: open.clone(), messages, loaded: true, up } }
+        }
+        .Note { text } => { if !text.is_empty() { s.note = text } }
     }
     .Redraw
+}
+
+fn selected(s: State) -> Option<Session> {
+    let items = visible(s)
+    if s.table.selected < items.len() { .Some(s.rows[items[s.table.selected]].clone()) } else { .None }
+}
+
+/// Handles a key while a window is open.
+fn dialog_key(mut s: State, code: u32) {
+    let next: Dialog = .Closed
+    match s.dialog {
+        .Closed => {}
+        .Confirm { targets, force, idle_for_s } => {
+            if code == 'y' {
+                s.jobs.push(.Stop { targets: targets.clone(), force, idle_for_s })
+                s.note = "Stopping ${sessions_text(targets.len())}…"
+            } else if code != 'n' && code != 'q' && code != terminal.KEY_ESCAPE {
+                return
+            }
+        }
+        .Preview { session, messages, loaded, up } => {
+            let at = up
+            if code == terminal.KEY_UP || code == 'k' { at += 1 }
+            else if code == terminal.KEY_DOWN || code == 'j' { at = at.saturating_sub(1) }
+            else if code == terminal.KEY_PAGE_UP { at += 10 }
+            else if code == terminal.KEY_PAGE_DOWN { at = at.saturating_sub(10) }
+            else if code != 'q' && code != terminal.KEY_ESCAPE && code != terminal.KEY_ENTER { return }
+            else { s.dialog = .Closed; return }
+            next = .Preview { session: session.clone(), messages: messages.clone(), loaded, up: at }
+        }
+    }
+    s.dialog = next
+}
+
+/// Handles a key that acts on sessions. Returns false for any other key.
+fn action_key(mut s: State, code: u32) -> bool {
+    if code == 'n' {
+        s.notify = !s.notify
+        s.note = if s.notify { "Notifications on" } else { "Notifications off" }
+        return true
+    }
+    if code == 'X' {
+        let limit = s.idle_limit_s
+        let targets = s.rows.filter { r => is_idle_for(r, limit) }
+        if targets.is_empty() { s.note = "Nothing has been idle for ${format_duration(limit)}" }
+        else { s.dialog = .Confirm { targets, force: false, idle_for_s: .Some(limit) } }
+        return true
+    }
+    if code != 'x' && code != 'c' && code != 'o' && code != terminal.KEY_ENTER { return false }
+    let .Some(r) = selected(s) else { return true }
+    if code == 'x' {
+        if r.status is .Stopped { s.note = "Already stopped" }
+        else { s.dialog = .Confirm { targets: [r.clone()], force: false, idle_for_s: .None } }
+    } else if code == 'c' {
+        let text = resume_command(r, std.os.target() is .Windows)
+        if text.is_empty() { s.note = "No resume command is known for this session" } else { s.jobs.push(.Copy { text }) }
+    } else if code == 'o' {
+        if r.folder.is_empty() { s.note = "The folder is not known" } else { s.jobs.push(.Open { folder: r.folder.clone(), host: r.host.clone() }) }
+    } else {
+        s.dialog = .Preview { session: r.clone(), messages: [], loaded: false, up: 0 }
+        s.jobs.push(.Preview { session: r.clone() })
+    }
+    true
 }
 
 pub fn on_event(mut s: State, ev: terminal.Event) -> tui.Action {
@@ -72,6 +243,11 @@ pub fn on_event(mut s: State, ev: terminal.Event) -> tui.Action {
     if kind == terminal.KEY_RELEASE { return .None }
     let ctrl = mods & terminal.MOD_CTRL != 0
     if ctrl && code == 'c' { return .Quit }
+    if !(s.dialog is .Closed) {
+        if !ctrl { dialog_key(mut s, code) }
+        return .Redraw
+    }
+    s.note = ""
     if s.filtering {
         if !ctrl { agents.lib.edit_filter(mut s.filter, mut s.filtering, code) }
         restore(mut s)
@@ -83,11 +259,11 @@ pub fn on_event(mut s: State, ev: terminal.Event) -> tui.Action {
         remember(mut s)
         return .Redraw
     }
-    if ctrl { return .None }
+    if ctrl { return .Redraw }
     if code == 'q' { return .Quit }
     if code == '/' { s.filtering = true }
     else if code == terminal.KEY_ESCAPE { s.filter = ""; restore(mut s) }
-    else { return .None }
+    else { let _ = action_key(mut s, code) }
     .Redraw
 }
 
@@ -98,8 +274,8 @@ fn count(s: State, status: Status) -> u64 {
 }
 
 fn summary(s: State) -> str {
-    let parts = ["${s.rows.len()} ${if s.rows.len() == 1 { "session" } else { "sessions" }}"].to_vec()
-    for st in [Status.Waiting, .Working, .Running, .Loaded, .Idle] {
+    let parts = [sessions_text(s.rows.len() - s.stopped.len())].to_vec()
+    for st in [Status.Waiting, .Working, .Running, .Loaded, .Idle, .Stopped] {
         let n = count(s, st)
         if n > 0 { parts.push("${n} ${st.label()}") }
     }
@@ -110,9 +286,10 @@ fn status_color(th: tui.Theme, status: Status) -> ui.tokens.PackedColor {
     match status {
         .Waiting => th.danger.foreground,
         .Working => th.ok.foreground,
-        .Running => th.accent.foreground,
-        .Loaded => th.accent.foreground,
+        .Running => th.link.foreground,
+        .Loaded => th.link.foreground,
         .Idle => th.quiet.foreground,
+        .Stopped => th.quiet.foreground,
     }
 }
 
@@ -126,6 +303,7 @@ fn columns(w: u64) -> Vec<tui.kit.TableCol> {
         cols.push(agents.lib.column("CPU", .fixed(7), true))
         cols.push(agents.lib.column("MEMORY", .fixed(8), true))
     }
+    if w >= 90 { cols.push(agents.lib.column("COST", .fixed(9), true)) }
     cols
 }
 
@@ -134,21 +312,24 @@ fn quiet_text(r: Session) -> str {
     match r.quiet_s { .Some(q) => format_duration(q), .None => "–" }
 }
 
-fn cell(r: Session, name: str) -> str {
+fn cell(r: Session, name: str, home: str) -> str {
     match name {
         "STATUS" => "● ${r.status.label()}",
         "AGENT" => r.agent.clone(),
-        "SESSION" => if r.name.is_empty() { "(untitled)" } else { r.name.clone() },
-        "FOLDER" => r.folder.clone(),
+        "SESSION" => title_of(r),
+        "FOLDER" => short_folder(home, r.folder),
         "IN" => r.host.clone(),
         "ACTIVE" => quiet_text(r),
         "CPU" => "${r.cpu_tenths / 10}.${r.cpu_tenths % 10}%",
+        "COST" => r.usage.short(),
         _ => agents.lib.format_memory(r.memory_kb),
     }
 }
 
 fn detail(r: Session) -> str {
     let parts: Vec<str> = []
+    if r.status is .Stopped { return "Stopped · press c to copy the command that resumes it" }
+    if !r.usage.is_empty() { parts.push("${format_count(r.usage.input)} tokens in, ${format_count(r.usage.output)} out") }
     if r.pid > 0 { parts.push("process ${r.pid}") }
     if r.age_s > 0 { parts.push("open for ${format_duration(r.age_s)}") }
     if r.helpers > 0 { parts.push("${r.helpers} helper ${if r.helpers == 1 { "process" } else { "processes" }}") }
@@ -186,8 +367,8 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) {
                     v.row_keyed("row", width: .Fill, height: .fixed(1), gap: 1, background: if i == s.table.selected { th.selected } else { ui.tokens.PackedColor.default() }) { mut v =>
                         v.on_click(.Pick { row: i })
                         for c in cols {
-                            let color = if c.title == "STATUS" { status_color(th, r.status) } else if r.status is .Idle { th.quiet.foreground } else { th.text.foreground }
-                            v.text_untrusted(cell(r, c.title), width: c.width, height: .fixed(1), foreground: color, align: c.align)
+                            let color = if c.title == "STATUS" { status_color(th, r.status) } else if r.status is .Idle || r.status is .Stopped { th.quiet.foreground } else { th.text.foreground }
+                            v.text_untrusted(cell(r, c.title, s.home), width: c.width, height: .fixed(1), foreground: color, align: c.align)
                         }
                     }
                 }
@@ -197,8 +378,8 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) {
             v.col(width: .Fill, height: .fixed(5), border: .Rounded, border_color: th.border, padding: .x(1), clip: true) { mut v =>
                 if s.table.selected < items.len() {
                     let r = s.rows[items[s.table.selected]]
-                    v.text_untrusted("${r.agent}: ${cell(r, "SESSION")}", foreground: th.title.foreground, bold: true)
-                    v.text_untrusted(if r.folder.is_empty() { "No folder" } else { r.folder.clone() }, foreground: th.text.foreground)
+                    v.text_untrusted("${r.agent}: ${title_of(r)}", foreground: th.title.foreground, bold: true)
+                    v.text_untrusted(if r.folder.is_empty() { "No folder" } else { short_folder(s.home, r.folder) }, foreground: th.text.foreground)
                     v.text_untrusted(detail(r), foreground: th.quiet.foreground)
                 }
             }
@@ -206,18 +387,96 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) {
         let hints: Vec<tui.kit.KeyHint> = if s.filtering {
             [agents.lib.hint("type", "to filter"), agents.lib.hint("enter", "keep"), agents.lib.hint("esc", "clear")]
         } else {
-            [agents.lib.hint("↑↓", "move"), agents.lib.hint("/", "filter"), agents.lib.hint("q", "quit")]
+            [
+                agents.lib.hint("enter", "preview"), agents.lib.hint("x", "stop"), agents.lib.hint("X", "stop idle"),
+                agents.lib.hint("c", "copy resume"), agents.lib.hint("o", "open folder"),
+                agents.lib.hint("n", if s.notify { "mute" } else { "notify" }), agents.lib.hint("/", "filter"), agents.lib.hint("q", "quit"),
+            ]
         }
-        tui.kit.key_hints(mut v, "hints", hints)
+        if s.note.is_empty() { tui.kit.key_hints(mut v, "hints", hints) }
+        else { v.row(width: .Fill, height: .fixed(1), padding: .x(1)) { mut v => v.text_untrusted(s.note, foreground: th.warn.foreground) } }
+        draw_dialog(s, mut v, w, h)
     }
+}
+
+fn draw_dialog(s: State, mut v: tui.View<Msg>, w: u64, h: u64) {
+    let th = v.theme()
+    let inner = std.num.min(w.saturating_sub(8), 100)
+    match s.dialog {
+        .Closed => {}
+        .Confirm { targets, force, idle_for_s } => {
+            let title = if force { "Force stop?" } else if idle_for_s is .Some(limit) { "Stop everything idle for over ${format_duration(limit)}?" } else { "Stop this session?" }
+            tui.kit.modal(mut v, "confirm", title, .{ width: .fixed((inner + 4).to_u16()), padding: .x(1) }) { mut v =>
+                let room = h.saturating_sub(12)
+                for i in 0..std.num.min(targets.len(), room) {
+                    let t = targets[i]
+                    let idle = match t.quiet_s { .Some(q) => if t.status is .Idle { "  idle ${format_duration(q)}" } else { "" }, .None => "" }
+                    v.text_untrusted("${t.agent}: ${title_of(t)}${idle}", foreground: th.text.foreground)
+                }
+                if targets.len() > room { v.text("and ${targets.len() - room} more", foreground: th.quiet.foreground) }
+                let warning = stop_warning(targets, force)
+                if !warning.is_empty() { v.text(warning, width: .Fill, foreground: th.warn.foreground, wrap: true) }
+                v.text("")
+                v.text("y  ${if force { "force stop" } else { "stop" }}     n  cancel", foreground: th.accent.foreground, bold: true)
+            }
+        }
+        .Preview { session, messages, loaded, up } => {
+            let lines = preview_lines(messages, inner)
+            let room = std.num.max(h.saturating_sub(9), 1)
+            let end = lines.len() - std.num.min(up, lines.len().saturating_sub(room))
+            tui.kit.modal(mut v, "preview", title_of(session), .{ width: .fixed((inner + 4).to_u16()), padding: .x(1) }) { mut v =>
+                if lines.is_empty() { v.text(if loaded { "No messages to show for this session" } else { "Loading…" }, foreground: th.quiet.foreground) }
+                for i in end.saturating_sub(room)..end {
+                    let (heading, text) = lines[i]
+                    v.text_untrusted(text, height: .fixed(1), foreground: if heading { th.accent.foreground } else { th.text.foreground }, bold: heading)
+                }
+                v.text("↑↓ scroll     esc close", foreground: th.quiet.foreground)
+            }
+        }
+    }
+}
+
+/// What someone should know before confirming, or `""`.
+fn stop_warning(targets: Vec<Session>, force: bool) -> str {
+    if force { return "It did not quit when asked. Forcing it can lose its last few seconds of work." }
+    let parts: Vec<str> = []
+    let helpers: u64 = 0
+    for t in targets {
+        helpers += t.helpers
+        if t.status is .Working { parts.push("It is working now, so you would interrupt it.") }
+        if t.name == "Background server" { parts.push("Other windows of this agent may be using this server.") }
+        if t.status is .Loaded { parts.push("This only unloads the model. Ollama keeps running.") }
+    }
+    if helpers > 0 { parts.push("Also stops ${helpers} helper ${if helpers == 1 { "process" } else { "processes" }}, including anything it left running.") }
+    std.text.join(parts, " ")
+}
+
+/// Wraps messages to `cols`. The first part of each pair marks a heading.
+fn preview_lines(messages: Vec<Message>, cols: u64) -> Vec<(bool, str)> {
+    let out: Vec<(bool, str)> = []
+    for m in messages {
+        if !out.is_empty() { out.push((false, "")) }
+        out.push((true, if m.from_user { "You" } else { "Agent" }))
+        for line in m.text.lines() {
+            let text = terminal.sanitize(line)
+            if text.is_empty() { out.push((false, "")) }
+            let at: u64 = 0
+            while at < text.len() {
+                let b = ui.tokens.wrap_break(text, at, text.len(), std.num.max(cols, 1))
+                out.push((false, text[at..b.end].clone()))
+                if b.next <= at { break }
+                at = b.next
+            }
+        }
+    }
+    out
 }
 
 /// Every session as plain text, one per line.
 pub fn as_text(s: State) -> str {
     let out = "${summary(s)}\n"
     for r in s.rows {
-        let name = if r.name.is_empty() { "(untitled)" } else { r.name.clone() }
-        out.push("  ${terminal.sanitize("${r.status.label()}  ${r.agent}  ${name}  ${r.folder}  in ${r.host}")}\n")
+        out.push("  ${terminal.sanitize("${r.status.label()}  ${r.agent}  ${title_of(r)}  ${short_folder(s.home, r.folder)}  in ${r.host}  ${r.usage.short()}")}\n")
     }
     out
 }
