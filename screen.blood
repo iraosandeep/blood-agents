@@ -295,7 +295,7 @@ fn status_color(th: tui.Theme, status: Status) -> ui.tokens.PackedColor {
 
 /// Narrow terminals drop the less important columns.
 fn columns(w: u64) -> Vec<tui.kit.TableCol> {
-    let cols = [agents.lib.column("STATUS", .fixed(10)), agents.lib.column("AGENT", .fixed(11)), agents.lib.column("SESSION", .Fill)].to_vec()
+    let cols = [agents.lib.column("STATUS", .fixed(11)), agents.lib.column("AGENT", .fixed(11)), agents.lib.column("SESSION", .Fill)].to_vec()
     if w >= 70 { cols.push(agents.lib.column("FOLDER", .Fill)) }
     if w >= 100 { cols.push(agents.lib.column("IN", .fixed(10))) }
     if w >= 60 { cols.push(agents.lib.column("ACTIVE", .fixed(8), true)) }

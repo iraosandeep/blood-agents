@@ -63,6 +63,12 @@ jobs:
             newest=$(echo "$needs" | grep -E '^GLIBC_[0-9.]+$' | tail -1)
             [ "$(printf '%s\n' "$newest" GLIBC_2.34 | sort -V | tail -1)" = GLIBC_2.34 ]
           done
+      - name: Check the version
+        run: |
+          want=$(sed -n 's/.*version: "\(.*\)".*/\1/p' package.blood | head -1)
+          [ "$(./dist/blood-agents version | tr -d '\r')" = "blood-agents $want" ]
+          if [ "$GITHUB_REF_TYPE" = tag ]; then [ "$GITHUB_REF_NAME" = "v$want" ]; fi
+          ./dist/blood-agents help
       - name: Read this machine
         run: |
           ./dist/blood-agents --once | tee out.txt
@@ -138,6 +144,11 @@ jobs:
         run: |
           sh install.sh
           "$HOME/.local/bin/blood-agents" --once
+          "$HOME/.local/bin/blood-agents" update --check
+          "$HOME/.local/bin/blood-agents" update --force
+          "$HOME/.local/bin/blood-agents" version
+          "$HOME/.local/bin/blood-agents" uninstall
+          [ ! -e "$HOME/.local/bin/blood-agents" ]
       - if: runner.os == 'Windows'
         shell: powershell
         run: |
@@ -145,5 +156,9 @@ jobs:
           $dir = "$env:LOCALAPPDATA\Programs\blood-agents"
           if ($LASTEXITCODE) { exit 1 }
           & "$dir\blood-agents.exe" --once
+          if ($LASTEXITCODE) { exit 1 }
+          & "$dir\blood-agents.exe" update --force
+          if ($LASTEXITCODE) { exit 1 }
+          & "$dir\blood-agents.exe" version
           if ($LASTEXITCODE) { exit 1 }
           if ([Environment]::GetEnvironmentVariable('Path', 'User') -notlike "*$dir*") { throw 'not on PATH' }

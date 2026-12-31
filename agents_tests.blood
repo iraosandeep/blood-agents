@@ -75,7 +75,7 @@ test "codex status follows the last turn" {
 }
 
 test "durations" {
-    assert format_duration(87_477) == "1d 0h" && format_duration(771) == "12m"
+    assert format_duration(87_477) == "1d" && format_duration(11_400) == "3h 10m" && format_duration(771) == "12m"
 }
 
 test "the highlight follows its session when the order changes" {
@@ -92,7 +92,7 @@ test "the screen fits wide and narrow terminals" {
     let _ = update(mut s, .Found { rows: found("waiting") })
     let app = tui.TestApp.new<Msg>(130, 24)
     app.draw { mut v => draw(mut s, mut v) }
-    for text in ["4 sessions · 1 needs you · 3 running", "Fix the cart", "/Users/me/shop", "llama3.2", "1 helper process", "MEMORY"] { assert app.contains(text) }
+    for text in ["4 sessions · 1 needs you · 3 running", "● needs you Claude Code", "Fix the cart", "/Users/me/shop", "llama3.2", "1 helper process", "MEMORY"] { assert app.contains(text) }
     let small = tui.TestApp.new<Msg>(50, 10)
     small.draw { mut v => draw(mut s, mut v) }
     assert small.contains("Fix the cart") && !small.contains("MEMORY")

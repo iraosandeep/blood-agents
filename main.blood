@@ -1,12 +1,12 @@
 /// Shows every AI agent session running on this computer: Claude Code, Codex, Ollama and others.
 namespace agents
 
-const USAGE: str = "usage: blood-agents [--once] [--idle-hours N]\n\nShows every AI agent session running on this computer, and can stop them.\n--once          prints them as text and exits\n--idle-hours N  how long a session must be idle before X stops it (default: 2)\n"
+const USAGE: str = "blood-agents: every AI agent session running on this computer\n\nUsage:\n  blood-agents [OPTIONS]        Open the list\n  blood-agents update           Install the latest version\n  blood-agents update --check   Only say whether there is a new version\n  blood-agents version          Print the version\n  blood-agents uninstall        Remove the program\n  blood-agents help             Print this help\n\nOptions:\n  --once           Print the sessions as text and exit\n  --idle-hours N   How long a session must be idle before X stops it (default: 2)\n\nKeys:\n  enter   preview messages      c   copy the resume command\n  x       stop the session      o   open its folder\n  X       stop idle sessions    n   turn notifications off or on\n  /       filter                q   quit"
 
 @derive(Copy)
 struct Options { once: bool, idle_hours: u64 }
 
-/// `.None` means the arguments were wrong or asked for help.
+/// `.None` means the arguments were wrong.
 fn parse_args(args: Vec<str>) -> Option<Options> {
     let o = Options { once: false, idle_hours: 2 }
     let i: u64 = 0
@@ -57,7 +57,9 @@ fn send_jobs(mut s: State, jobs: std.sync.Channel<Job>) {
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
-        let .Some(options) = parse_args(std.os.args()) else {
+        let args = std.os.args()
+        if parse_command(args) is .Some(c) { return run_command(c) }
+        let .Some(options) = parse_args(args) else {
             std.sys.Stdio.eprintln(USAGE)
             return 2
         }

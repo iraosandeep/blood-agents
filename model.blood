@@ -237,9 +237,14 @@ pub fn sort_sessions(mut rows: Vec<Session>) {
     std.sort.sort_by_key(mut rows) { s => (s.status.rank(), s.quiet_s ?? s.age_s, s.pid) }
 }
 
+/// Leaves out the smaller unit when it is zero.
+fn two_units(big: u64, big_unit: str, small: u64, small_unit: str) -> str {
+    if small == 0 { "${big}${big_unit}" } else { "${big}${big_unit} ${small}${small_unit}" }
+}
+
 pub fn format_duration(seconds: u64) -> str {
     if seconds < 60 { "${seconds}s" }
     else if seconds < 3600 { "${seconds / 60}m" }
-    else if seconds < 86_400 { "${seconds / 3600}h ${seconds % 3600 / 60}m" }
-    else { "${seconds / 86_400}d ${seconds % 86_400 / 3600}h" }
+    else if seconds < 86_400 { two_units(seconds / 3600, "h", seconds % 3600 / 60, "m") }
+    else { two_units(seconds / 86_400, "d", seconds % 86_400 / 3600, "h") }
 }

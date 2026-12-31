@@ -60,7 +60,7 @@ test "stop idle takes only sessions that report being idle for long enough" {
     let s = open([idle_session("old", 7200), idle_session("new", 7199), working, unknown])
     press(mut s, 'X')
     let shown = screen_of(mut s)
-    assert shown.contains("Stop everything idle for over 2h 0m?") && shown.contains("idle 2h 0m")
+    assert shown.contains("Stop everything idle for over 2h?") && shown.contains("idle 2h")
     press(mut s, 'y')
     let .Stop { targets, idle_for_s, .. } = s.jobs[0] else { assert false; return }
     assert targets.len() == 1 && targets[0].key == "old" && idle_for_s == .Some(7200)
